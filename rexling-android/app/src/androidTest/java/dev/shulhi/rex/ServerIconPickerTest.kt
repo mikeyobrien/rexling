@@ -35,12 +35,23 @@ class ServerIconPickerTest {
         val server=ServerProfile.create("Work Mac","https://work.example","work",ServerIcon.MAC_MINI)
         var saved: Triple<String,String,ServerIcon>?=null;var closed=0
         ui.setContent {RexTheme(true,ThemeCatalog.defaults[0]) {
-            ServerEditor(server,{closed++},{name,url,icon->saved=Triple(name,url,icon);null})
+            ServerEditor(server,{closed++},onSave={name,url,icon->saved=Triple(name,url,icon);null})
         }}
         ui.onNodeWithContentDescription("Choose server icon").performClick()
         ui.onNode(hasText("MacBook") and hasAnyAncestor(isPopup())).performClick()
         ui.runOnIdle {assertNull(saved);assertEquals(0,closed)}
-        ui.onNodeWithText("Save & connect").performClick()
+        ui.onNodeWithText("Save").performClick()
         ui.runOnIdle {assertEquals(Triple(server.label,server.endpoint,ServerIcon.MACBOOK),saved);assertEquals(1,closed)}
+    }
+    @Test fun reachabilityIsForTheSavedConnection() {
+        val server=ServerProfile.create("Shipyard","https://shipyard.example","fixture")
+        val open=mutableStateOf(true)
+        ui.setContent {RexTheme(false,ThemeCatalog.defaults[1]) {
+            if(open.value) ServerEditor(server,{open.value=false},
+                status=ServerStatus("connected",version="0.1.0-preview.25")) {_,_,_->null}
+        }}
+        ui.onNodeWithText("Reachable · Rex 0.1.0-preview.25").assertIsDisplayed()
+        ui.onNodeWithText(server.endpoint).performTextReplacement("https://other.example")
+        ui.onNodeWithText("Reachable · Rex 0.1.0-preview.25").assertDoesNotExist()
     }
 }

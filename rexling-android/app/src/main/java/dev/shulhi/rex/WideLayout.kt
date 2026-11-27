@@ -25,6 +25,48 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+internal enum class TabBarPosition(val label: String) { BOTTOM("Bottom"), LEFT("Left"), RIGHT("Right") }
+internal enum class TabRailStyle(val label: String) { ICONS("Icons"), TITLES("Icons and titles") }
+
+internal fun tabRailWidth(style: TabRailStyle,windowWidthDp: Int=0)=when(style) {
+    TabRailStyle.ICONS->52.dp
+    TabRailStyle.TITLES->(windowWidthDp/4f).dp.coerceIn(172.dp,240.dp)
+}
+
+/** Where the tab bar sits, and how a side rail draws its tabs. Kept separately for folded and unfolded screens. */
+internal data class TabBarLayout(val position: TabBarPosition=TabBarPosition.BOTTOM,val style: TabRailStyle=TabRailStyle.ICONS) {
+    val side: Boolean get()=position!=TabBarPosition.BOTTOM
+    fun encode()="${position.name},${style.name}"
+    companion object {
+        fun decode(raw: String?,default: TabBarLayout): TabBarLayout {
+            val parts=raw?.split(',') ?: return default
+            val position=TabBarPosition.entries.firstOrNull {it.name==parts.getOrNull(0)} ?: return default
+            val style=TabRailStyle.entries.firstOrNull {it.name==parts.getOrNull(1)} ?: default.style
+            return TabBarLayout(position,style)
+        }
+    }
+}
+
+/** Width profile for per-window font size and layout preferences. */
+internal enum class TabWidthClass(val title: String,val range: String,val key: String) {
+    NARROW("Narrow","Under 440 dp","tab_layout_narrow"),
+    MEDIUM("Medium","440–759 dp","tab_layout_medium"),
+    WIDE("Wide","760 dp and up","tab_layout_wide");
+    companion object {
+        fun of(widthDp: Int): TabWidthClass = when {
+            widthDp<440 -> NARROW
+            widthDp<760 -> MEDIUM
+            else -> WIDE
+        }
+    }
+}
+
+/** The current app window's width class, and its width in dp; follows folding, rotation and split-screen resizes. */
+@Composable internal fun currentTabWidth(): Pair<TabWidthClass,Int> {
+    val width=androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
+    return TabWidthClass.of(width) to width
+}
+
 /** Wide screens show the tab list beside the terminal instead of behind the title. */
 internal val WideLayoutMinWidth=600.dp
 

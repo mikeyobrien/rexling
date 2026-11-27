@@ -77,10 +77,10 @@ class ThemeColorsTest {
     @Test fun builtInDarkThemeDrawsWhatItDrewBefore() = assertBuiltIn(true)
     @Test fun builtInLightThemeDrawsWhatItDrewBefore() = assertBuiltIn(false)
 
-    @Test fun onlyOnBackgroundMovesAndNothingReadsIt() {
+    @Test fun onlyOnBackgroundMoves() {
         // The built-in themes left onBackground to Material 3 while all 41 presets map it from
-        // content. In material3 1.3.2 the role is read by no component: it appears in ColorScheme
-        // and the token constants only. The app never reads it either.
+        // content. Text drawn straight on the canvas takes the role through
+        // contentColorFor(background), so the built-in themes now colour it like every preset.
         for(dark in listOf(true,false)) {
             val tokens=if(dark) DefaultUiTokens.dark else DefaultUiTokens.light
             assertEquals(Color(tokens.getValue("content")).toArgb(),rexColorScheme(dark,tokens).onBackground.toArgb())

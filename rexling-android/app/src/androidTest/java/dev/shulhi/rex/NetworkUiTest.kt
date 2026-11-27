@@ -9,10 +9,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.runBlocking
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import org.junit.Assert.*
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
@@ -80,12 +82,12 @@ class NetworkUiTest {
         }
     }
     @Test fun serverEditorOffersPerServerNetworkAndSetup() {
-        compose.setContent {MaterialTheme {ServerEditor(null,{}, {_,_,_->null})}}
+        compose.setContent {MaterialTheme {ServerEditor(null,{},onSave={_,_,_->null})}}
         compose.onNodeWithText("Connection network").assertDoesNotExist()
         compose.onNodeWithText("Server URL").performTextInput("https://shipyard")
         compose.onNodeWithText("Phone network / VPN").performScrollTo().performClick()
         compose.onNodeWithText("Built-in Tailscale").performClick()
-        compose.onNodeWithText("Set up / sign in").assertIsDisplayed()
+        compose.onNodeWithText("Set up / sign in").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Built-in Tailscale").performClick()
         compose.onNodeWithText("Phone network / VPN").performClick()
         compose.onNodeWithText("Use this phone’s network and existing VPN.").assertIsDisplayed()
@@ -166,7 +168,7 @@ class NetworkUiTest {
         compose.runOnIdle {assertEquals(0,continued)}
     }
     @Test fun sshEditorOffersKeyImportAndKeylessConnection() {
-        compose.setContent {MaterialTheme {ServerEditor(ServerProfile.create("Test SSH","ssh://tester@example.com"),{}, {_,_,_->null})}}
+        compose.setContent {MaterialTheme {ServerEditor(ServerProfile.create("Test SSH","ssh://tester@example.com"),{}) {_,_,_->null}}}
         compose.onNodeWithText("Import new key").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("No key").assertIsDisplayed()
         compose.waitForIdle()

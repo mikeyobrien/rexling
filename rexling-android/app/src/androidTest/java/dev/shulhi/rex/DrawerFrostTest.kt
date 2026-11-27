@@ -31,6 +31,7 @@ class DrawerFrostTest {
     @get:Rule val ui=createComposeRule()
     @Test fun drawersAndMenuBlurTheBackdropAndFollowLiveChangesInBothThemes() {
         val choice=mutableIntStateOf(-1);val dark=mutableStateOf(false);val green=mutableStateOf(false)
+        val captureBackdrop=mutableStateOf(true)
         val server=ServerProfile.create("Test Mac","https://fixture.example","mac")
         val target=SessionTarget(server,SessionItem("s","Development"),SessionDetail("this device",1,1))
         val codex=ProgramIdentity.resolve(listOf("codex"))
@@ -41,7 +42,7 @@ class DrawerFrostTest {
         ui.setContent {RexTheme(dark.value,ThemeCatalog.defaults[if(dark.value) 0 else 1]) {
             val haze=remember {HazeState()}
             Box(Modifier.fillMaxSize()) {
-                Canvas(Modifier.fillMaxSize().hazeSource(haze)) {
+                Canvas(Modifier.fillMaxSize().then(if(captureBackdrop.value) Modifier.hazeSource(haze) else Modifier)) {
                     if(green.value) drawRect(Color.Green) else {
                         val stripe=2.dp.toPx()
                         repeat((size.width/stripe).toInt()+1) {x->drawRect(if(x%2==0) Color.Red else Color.Blue,
@@ -63,7 +64,7 @@ class DrawerFrostTest {
         }}
         for(isDark in listOf(false,true)) for(kind in 0..3) {
             ui.runOnIdle {choice.intValue=-1};ui.waitForIdle()
-            ui.runOnIdle {dark.value=isDark;green.value=false;choice.intValue=kind};ui.waitForIdle()
+            ui.runOnIdle {dark.value=isDark;green.value=false;captureBackdrop.value=true;choice.intValue=kind};ui.waitForIdle()
             val overlay=ui.onNodeWithTag("Frosted overlay")
             overlay.assertIsDisplayed()
             // The content must move with the sheet, outside any pre-offset clip.

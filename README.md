@@ -46,13 +46,12 @@ Measured on an x86_64 emulator at 60 Hz against a local Rex server:
 | Fast-fling frames stuck at the scroll edge | 45% | 0% |
 | Frames drawn in 5 idle seconds, wide layout with a working tab | 302 | 11 |
 
-The fork is based on upstream build 157 and does not yet include changes
-upstream made after that.
+The fork tracks upstream build 179 while keeping this interface.
 
 ## Overview
 
 Rexling is an unofficial native Android client for Superlogical Rex.
-Access your terminal sessions from your phone over Tailscale, with touch controls
+Access your terminal sessions from your phone or tablet, with touch controls
 for everyday shell work, Neovim, Codex and Claude.
 
 ## Installation and build
@@ -87,14 +86,18 @@ Studio to work on the app.
 ## Features
 
 - **Connection options** — SSH with encrypted key storage or keyless Tailscale SSH,
-  optional built-in Tailscale and custom Headscale control servers. See [connection setup](docs/connections.md).
-
+  optional built-in Tailscale and custom Headscale control servers. [Connection setup](docs/connections.md)
 - **Servers and sessions** — connect to multiple Rex servers, create and rename
   sessions, and restore your last session, tab and pane.
 - **Tabs and panes** — one switcher for sessions, tabs and panes. Tap to open,
   swipe a row to close, hold it to rename or split, drag it to reorder, and
-  dock or float panes. Optional minimized
-  floating panes sit in an icon dock.
+  dock or float panes.
+- **Foldables and tablets** — show up to four tiled panes at once on supported
+  full-screen layouts. Floating panes can sit over tiled terminals on unfolded
+  foldables.
+- **Floating pane dock** — hold and drag the dock to move it. Tap it to open a
+  pane or fan out a group. The dock shows the pane count and unread activity,
+  and panes animate into and out of it.
 - **Automatic pane takeover** — opening a pane takes control and resizes its
   terminal to fit your screen, letting terminal applications reflow their text.
 - **Kitty graphics** — display terminal images through libghostty, including
@@ -112,16 +115,17 @@ Studio to work on the app.
   Ctrl+Alt+P and Ctrl+Alt+S open the pane and session pickers, and Ctrl+Alt+K opens
   the on-screen keyboard. Ctrl+Alt combinations never reach the running program.
   A mouse or trackpad clicks, scrolls and opens links exactly as a finger does.
-- **Image uploads** — paste or attach images to supported Rex servers, with
-  upload progress and cancellation. Rex inserts the uploaded file’s path into
-  the destination terminal. Requires Rex API revision 11 or newer.
+- **File and image transfers** — paste images or attach files with upload progress
+  and cancellation, or download files from terminal links (requires Rex API
+  revision 11+ for uploads, 19+ for downloads).
 - **Port forwarding** — open remote TCP services in your phone’s browser, with
   automatic reconnection and background forwarding. Requires Rex API revision 14
   or newer.
 - **Activity and notifications** — track working tasks, finished tasks and
-  requests for attention, with optional background alerts.
-- **Appearance** — light, dark and system themes, program icons and frosted
-  overlays.
+  requests for attention. Unread dots identify tabs and floating panes with
+  new activity, with optional background alerts.
+- **Display options** — light, dark and system themes, a compact top bar that
+  can follow the keyboard, immersive mode, program icons and frosted overlays.
 
 See the [Android guide](rexling-android/README.md) for more details.
 

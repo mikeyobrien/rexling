@@ -42,7 +42,8 @@ internal class ActionCardModel(val overline: String,val title: String,
     /** The grid as "63 × 58", blank until there is a screen. */
     val size: String,
     /** "Release" or "Take over". */
-    val ownership: CardAction?,val tiles: List<CardAction>,val places: List<CardAction>,val preferences: ()->Unit,val close: CardClose?=null)
+    val ownership: CardAction?,val tiles: List<CardAction>,val places: List<CardAction>,val preferences: ()->Unit,val close: CardClose?=null,
+    val showProgramResume: Boolean=false,val programResume: ProgramResumeStatus?=null)
 
 private val CardGroupShape=Kit.group
 
@@ -92,6 +93,10 @@ private val CardGroupShape=Kit.group
                 }
             }
             Column(Modifier.fillMaxWidth().clip(CardGroupShape).background(group)) {
+                if(model.showProgramResume) {
+                    ProgramResumeRow(model.programResume)
+                    if(model.places.isNotEmpty()) HorizontalDivider(Modifier.padding(start=56.dp,end=16.dp),color=scheme.outline.copy(alpha=.25f))
+                }
                 model.places.forEachIndexed {index,action->
                     if(index>0) HorizontalDivider(Modifier.padding(start=56.dp,end=16.dp),color=scheme.outline.copy(alpha=.25f))
                     val color=scheme.onSurface.copy(alpha=if(action.run!=null) 1f else .38f)
@@ -121,6 +126,38 @@ private val CardGroupShape=Kit.group
                     if(asking) KitButton("Close",leave(close.run ?: {}),tone=KitTone.DESTRUCTIVE)
                 }
             }
+        }
+    }
+}
+
+@Composable private fun ProgramResumeRow(status: ProgramResumeStatus?) {
+    val scheme=MaterialTheme.colorScheme
+    val text=when(status?.state) {
+        "ready"->"Ready to resume"
+        "blocked"->"Can’t resume"
+        "none"->"No resume record"
+        "notSelected"->"No program selected to resume"
+        "unavailable"->"Status unavailable"
+        else->"Checking…"
+    }
+    val reason=if(status?.state=="blocked") when(status.reason) {
+        "no_rule"->"No matching resume rule"
+        "dir_not_allowed"->"Working directory is outside the rule"
+        "flag_not_listed"->"A launch flag is outside the rule"
+        "flag_value","flags_differ"->"Launch flags don’t match the rule"
+        "program_differs"->"The resume command names a different program"
+        "wrapped"->"The program runs inside a wrapper"
+        "launch_unreadable"->"Rex couldn’t read the launch arguments"
+        "config_incomplete"->"Rex couldn’t load its configuration"
+        else->"Rex didn’t trust the resume command"
+    } else null
+    val detail=listOfNotNull(status?.program?.takeIf {it.isNotBlank()},text,reason).joinToString(" · ")
+    val ready=status?.state=="ready"
+    Row(Modifier.fillMaxWidth().heightIn(min=56.dp).padding(horizontal=18.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically) {
+        ChromeSymbol(if(ready) ChromeIcon.CHECK else ChromeIcon.REFRESH,Modifier.size(20.dp),if(ready) scheme.primary else scheme.onSurfaceVariant)
+        Column(Modifier.weight(1f).padding(start=18.dp)) {
+            Text("Program resume",fontSize=16.sp,fontWeight=FontWeight.Medium,color=scheme.onSurface,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text(detail,fontSize=12.sp,color=scheme.onSurfaceVariant,maxLines=2,overflow=TextOverflow.Ellipsis)
         }
     }
 }

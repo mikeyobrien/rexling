@@ -6,7 +6,8 @@ import org.json.JSONObject
 data class SessionItem(val id: String, val label: String)
 data class SessionDetail(val attachment: String, val tabs: Int, val panes: Int)
 data class BlockItem(val id: String, val label: String)
-data class WindowItem(val id: String, val label: String, val blocks: List<BlockItem>,val layout: List<PanePlacement> = emptyList())
+data class WindowItem(val id: String, val label: String, val blocks: List<BlockItem>,val layout: List<PanePlacement> = emptyList(),val splits: List<PaneSplitLine> = emptyList(),
+    /** The pane Rex shows over the whole window, or blank. */ val zoomed: String="")
 data class TerminalScroll(val total: Long=0,val offset: Long=0,val visible: Long=0) {
     val available: Long get()=(total-visible).coerceAtLeast(0)
     val below: Long get()=(available-offset).coerceAtLeast(0)
@@ -21,6 +22,7 @@ data class TerminalScreen(val columns: Int, val rows: Int, val cursorX: Int?, va
     fun isSemanticInputRow(row: Int): Boolean = inputFlags and 16!=0 && scroll.below==0L &&
         row in lines.indices && lines[row].any {it.attributes and (1 shl 30)!=0}
     val mouseTracking: Boolean get()=inputFlags and 1!=0
+    val alternateScreen: Boolean get()=inputFlags and 2!=0
     val applicationScroll: Boolean get()=inputFlags and 1!=0 || inputFlags and 6==6
     fun plainText(): String = (0 until rows).joinToString("\n") { y ->
         cells.asSequence().filter { it.y == y && it.width > 0 }.joinToString("") { it.text.ifEmpty { " " } }.trimEnd()
@@ -42,6 +44,9 @@ data class TerminalScreen(val columns: Int, val rows: Int, val cursorX: Int?, va
     }
 }
 data class TerminalClipboardWrite(val serial: Long,val text: String,val block: String,val connection: Long,val navigation: Long,val local: Boolean=false)
+data class ProgramResumeStatus(val state: String,val program: String,val reason: String)
+
+data class UndoTerminalClose(val serial: Long,val tab: Boolean)
 
 data class AppState(
     val terminalProgress: Map<String,TerminalProgress> = emptyMap(),
@@ -51,10 +56,14 @@ data class AppState(
     val activityLoading: Boolean=false,val activityError: String="",val activityPartial: Boolean=false,
     val titles: Map<String, String> = emptyMap(),
     val directories: Map<String, String> = emptyMap(),
+    val mirrorWaiting: Set<String> = emptySet(),
     val previewFrames: Map<String, TerminalScreen> = emptyMap(), val sessionDetails: Map<String, SessionDetail> = emptyMap(),
+    internal val paneCatalog: PaneCatalogSnapshot? = null, internal val paneCatalogLoading: Boolean = false,
     val revision: Long = 0, val phase: String = "disconnected", val endpoint: String = "",
     internal val clipboardWrite: TerminalClipboardWrite?=null,
-    val identity: String = "", val error: String = "", val notice: String = "",
+    val identity: String = "", val serverVersion: String = "", val error: String = "", val notice: String = "",
+    val supportsProgramResume: Boolean=false,val programResume: ProgramResumeStatus?=null,
+    val supportsUndoClose: Boolean=false,val undoClose: UndoTerminalClose?=null,
     val sessions: List<SessionItem> = emptyList(), val windows: List<WindowItem> = emptyList(),
     val selectedSession: String = "", val selectedBlock: String = "", val controlled: Boolean = false,
     /** A session the server reported gone; the app drops its saved place for it. */
@@ -62,6 +71,7 @@ data class AppState(
     val screen: TerminalScreen? = null, val creating: Boolean = false, val navigationId: Long = 0,val tabMoveId: Long=0,val paneMoveId: Long=0,val connectionEpoch: Long=0,val otherOwner: Boolean=false,val attentionCount: Int=0,
     internal val serverCommands: ServerCommandCatalog?=null,internal val serverCommandRun: ServerCommandRun?=null,
     internal val cachedPrograms: Set<String> = emptySet(),
+    internal val awaitingPaneSelection: Boolean = false,
 ) {
     val connected: Boolean get() = phase == "connected"
     companion object {
@@ -83,13 +93,23 @@ data class AppState(
                 programs = root.optJSONObject("programs")?.let { programs -> programs.keys().asSequence().associateWith { id ->
                     ProgramIdentity.resolve(programs.optJSONArray(id).objects { it as String })
                 } } ?: emptyMap(),
+                staleSession=root.optString("staleSession"), awaitingPaneSelection=root.optBoolean("awaitingPaneSelection"),
+                mirrorWaiting=root.optJSONArray("mirrorWaiting").objects {it as String}.toSet(),
                 previewFrames = root.optJSONObject("previews")?.let { frames -> frames.keys().asSequence().associateWith { TerminalScreen.parse(frames.getJSONObject(it)) } } ?: emptyMap(),
                 sessionDetails = root.optJSONObject("sessionDetails")?.let { details -> details.keys().asSequence().associateWith { key ->
                     val d=details.getJSONObject(key);SessionDetail(d.optString("attachment"),d.optInt("tabs"),d.optInt("panes")) } } ?: emptyMap(),
+                paneCatalog=root.optJSONObject("paneCatalog")?.let(PaneCatalogSnapshot::parse),paneCatalogLoading=root.optBoolean("paneCatalogLoading"),
                 revision = root.optLong("revision"), navigationId = root.optLong("navigationId"),tabMoveId=root.optLong("tabMoveId"),paneMoveId=root.optLong("paneMoveId"),connectionEpoch=root.optLong("connectionEpoch"),otherOwner=root.optBoolean("otherOwner"),attentionCount=root.optInt("attentionCount").coerceIn(0,1024), phase = root.optString("phase", "disconnected"),
                 clipboardWrite=root.optJSONObject("clipboard")?.let {TerminalClipboardWrite(it.optLong("serial"),it.optString("text"),it.optString("block"),it.optLong("connection"),it.optLong("navigation"),it.optBoolean("local"))},
                 endpoint = root.optString("endpoint"), identity = root.optString("identity"),
+                serverVersion=root.optString("serverVersion"),
                 error = root.optString("error"), notice = root.optString("notice"),
+                supportsProgramResume=root.optBoolean("supportsProgramResume"),
+                programResume=root.optJSONObject("programResume")?.let {
+                    ProgramResumeStatus(it.optString("state"),it.optString("program"),it.optString("reason"))
+                },
+                supportsUndoClose=root.optBoolean("supportsUndoClose"),
+                undoClose=root.optJSONObject("undoClose")?.let {UndoTerminalClose(it.getLong("serial"),it.optBoolean("tab"))},
                 sessions = root.optJSONArray("sessions").objects { value ->
                     val s = value as JSONObject; SessionItem(s.getString("session_id"), s.optString("label", "Session"))
                 },
@@ -101,17 +121,17 @@ data class AppState(
                     val ids=blocks.mapTo(hashSetOf()) {it.id}
                     val layout=w.optJSONArray("layout").objects {PanePlacement.parse(it as? JSONObject)}.filterNotNull()
                         .filter {it.id in ids}.sortedBy {it.layer}.asReversed().distinctBy {it.id}.asReversed()
-                    WindowItem(w.optString("id"), w.optString("label", "Window"),blocks,layout)
+                    val splits=w.optJSONArray("splits").objects {PaneSplitLine.parse(it as? JSONObject)}.filterNotNull()
+                    WindowItem(w.optString("id"), w.optString("label", "Window"),blocks,layout,splits,w.optString("zoomed"))
                 },
                 selectedSession = root.optString("selectedSession"), selectedBlock = root.optString("selectedBlock"),
-                staleSession = root.optString("staleSession"),
                 controlled = root.optBoolean("controlled"), creating = root.optBoolean("creating"), screen = root.optJSONObject("screen")?.let(TerminalScreen::parse),
             )
         }
     }
 }
 private fun argb(rgb: Int): Int = rgb or (0xff shl 24)
-private fun <T> JSONArray?.objects(map: (Any) -> T): List<T> = if (this == null) emptyList() else (0 until length()).map { map(get(it)) }
+internal fun <T> JSONArray?.objects(map: (Any) -> T): List<T> = if (this == null) emptyList() else (0 until length()).map { map(get(it)) }
 
 object TerminalInput {
     // Shift+Enter has no legacy encoding (it would be a plain \r). The engine

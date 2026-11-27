@@ -21,17 +21,16 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-internal const val MinFontSize=8
-internal const val MaxFontSize=20
-
 /** Every setting shows its choices in its own row, so none of them needs a sentence underneath. */
 @Composable internal fun PreferencesSheet(onClose: ()->Unit,
     appearance: Appearance=Appearance.SYSTEM,onAppearance: (Appearance)->Unit={},onColors: ()->Unit={},
-    fontSize: Int=10,onFontSize: (Int)->Unit={},
+    fontSize: Float=10f,onFontSize: (Float)->Unit={},
+    multiPane: Boolean=false,onMultiPane: (Boolean)->Unit={},showMultiPane: Boolean=true,
     keepScreenAwake: KeepScreenAwake=KeepScreenAwake.SYSTEM,onKeepScreenAwake: (KeepScreenAwake)->Unit={},
     arrowJoystickEnabled: Boolean=true,onArrowJoystick: (Boolean)->Unit={},
     shortcutGesture: ControlShortcutGesture=ControlShortcutGesture.HOLD,onShortcutGesture: (ControlShortcutGesture)->Unit={},
@@ -39,6 +38,7 @@ internal const val MaxFontSize=20
     minimizeFloatingPanes: Boolean=false,onMinimizeFloatingPanes: (Boolean)->Unit={},
     onNetwork: ()->Unit={},onAlerts: ()->Unit={},onForwards: ()->Unit={},onControlItems: ()->Unit={},onSshKeys: ()->Unit={},
     codexTitleAttention: Boolean=false,onCodexTitleAttention: (Boolean)->Unit={},onAbout: ()->Unit={},hazeState: dev.chrisbanes.haze.HazeState?=null) {
+    val fontSizeLabel=if(fontSize==fontSize.toInt().toFloat()) "${fontSize.toInt()}" else "$fontSize"
     SettingsDrawer("Preferences","Close preferences",onClose,hazeState) {
         Column(Modifier.fillMaxWidth().heightIn(max=sheetBodyMax(640.dp)).verticalScroll(rememberScrollState()).padding(horizontal=12.dp).padding(top=4.dp,bottom=12.dp),
             verticalArrangement=Arrangement.spacedBy(10.dp)) {
@@ -47,11 +47,12 @@ internal const val MaxFontSize=20
                 GoRow("Colors",onColors)
                 ChoiceRow("Text size") {
                     Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                        StepButton("−","Decrease text size",fontSize>MinFontSize) {onFontSize(fontSize-1)}
-                        Text("$fontSize",Modifier.widthIn(min=34.dp).semantics {contentDescription="Text size $fontSize"},fontFamily=MonoUi,fontSize=15.sp,textAlign=androidx.compose.ui.text.style.TextAlign.Center)
-                        StepButton("+","Increase text size",fontSize<MaxFontSize) {onFontSize(fontSize+1)}
+                        StepButton("−","Decrease text size",fontSize>TerminalFontSizes.start) {onFontSize(fontSize-TerminalFontSizeStep)}
+                        Text(fontSizeLabel,Modifier.widthIn(min=38.dp).semantics {contentDescription="Text size $fontSizeLabel"},fontFamily=MonoUi,fontSize=15.sp,textAlign=TextAlign.Center)
+                        StepButton("+","Increase text size",fontSize<TerminalFontSizes.endInclusive) {onFontSize(fontSize+TerminalFontSizeStep)}
                     }
                 }
+                if(showMultiPane) ChoiceRow("Panes") {Segmented(listOf(false to "Single",true to "Multi"),multiPane,onMultiPane)}
                 ChoiceRow("Keep awake",last=true) {Segmented(listOf(KeepScreenAwake.SYSTEM to "Off",KeepScreenAwake.VISIBLE to "Visible",KeepScreenAwake.ACTIVE to "Active"),keepScreenAwake,onKeepScreenAwake)}
             }
             ChoiceGroup {

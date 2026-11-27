@@ -63,5 +63,5 @@ import dev.chrisbanes.haze.HazeState
 
 /** A settings sheet: the card with nothing beside its title. */
 @Composable internal fun SettingsDrawer(title: String,closeDescription: String,onClose: ()->Unit,
-    hazeState: HazeState?=null,onBack: (() -> Unit)?=null,swipeToDismiss: Boolean=true,backDescription: String="Back to appearance",content: @Composable ColumnScope.()->Unit) =
-    SheetCard(title,closeDescription,onClose,hazeState,onBack=onBack,swipeToDismiss=swipeToDismiss,backDescription=backDescription,content=content)
+    hazeState: HazeState?=null,onBack: (() -> Unit)?=null,swipeToDismiss: Boolean=true,fixed: Boolean=false,backDescription: String="Back to appearance",content: @Composable ColumnScope.()->Unit) =
+    SheetCard(title,closeDescription,onClose,hazeState,onBack=onBack,swipeToDismiss=swipeToDismiss && !fixed,backDescription=backDescription,content=content)

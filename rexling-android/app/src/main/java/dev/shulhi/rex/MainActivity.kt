@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.Manifest
 import android.os.Build
 import android.provider.Settings
@@ -18,6 +19,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -27,7 +29,6 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
@@ -39,17 +40,30 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -105,10 +119,15 @@ class MainActivity : ComponentActivity() {
 
 private enum class CommandStep { PALETTE, SPLIT, RENAME }
 private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme: Boolean,val step: CommandStep=CommandStep.PALETTE)
+private data class TerminalCloseTarget(val session: String,val id: String,val label: String,val tab: Boolean,val blocks: List<String>)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun RexWorkspace(model: RexModel,client: RexConnection) {
     val state by client.chromeState.collectAsState()
+    val connectionRequested=model.activeConnectionRequested
+    val connectionPhase=if(connectionRequested && state.phase in listOf("disconnected","paused")) {
+        if(client.hasScreen) "reconnecting" else "connecting"
+    } else state.phase
     val navigation=client.navigationRequest
     val displayedSession=navigation.session ?: state.selectedSession
     val currentSessionKey=sessionKey(model.activeServerId,displayedSession)
@@ -120,19 +139,18 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
     val changingSession=navigation.session!=null && navigation.session!=state.selectedSession
     val windows=if(changingSession) emptyList() else client.orderedWindows(state)
     val window=windows.firstOrNull {w->w.blocks.any {it.id==displayedBlock}} ?: windows.firstOrNull {it.blocks.isNotEmpty()}
-    val activityBadges=remember(model.activitySources,model.activeServer,displayedSession,windows) {
-        ActivityBadgePolicy.route(model.activitySources,model.activeServer,displayedSession,windows)
-    }
+    val activeWindowId=window?.id.orEmpty()
     val ready=state.connected && !navigation.pending && !state.creating
+    var dismissedUndo by remember(client) {mutableLongStateOf(0)}
     val keyTarget=client.keyTarget()
     val terminalHaze=remember {HazeState()}
     val workspaceHaze=remember {HazeState()}
+    val headerHaze=remember {HazeState()}
     var readyBackdrop by remember {mutableStateOf(false)}
     var floatingBackdrop by remember {mutableStateOf(false)}
     var wheelBackdrop by remember {mutableStateOf(false)}
     val palette=LocalTerminalPalette.current
     var endpoint by rememberSaveable {mutableStateOf(client.savedEndpoint)}
-    var showServer by rememberSaveable {mutableStateOf(true)}
     var servers by remember {mutableStateOf(false)}
     var addServer by remember {mutableStateOf(false)}
     var addEndpoint by remember {mutableStateOf("")}
@@ -152,7 +170,8 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
     var alerts by remember {mutableStateOf(false)}
     var commandFlow by remember {mutableStateOf<CommandFlow?>(null)}
     var restoreCommandIme by remember {mutableStateOf<TerminalCommandTarget?>(null)}
-    val fontSize=model.fontSize
+    var closeTarget by remember {mutableStateOf<TerminalCloseTarget?>(null)}
+    var allPanesOpen by rememberSaveable {mutableStateOf(false)}
     var terminalView by remember {mutableStateOf<TerminalView?>(null)}
     val context=LocalContext.current
     var networkAction by remember {mutableStateOf<(() ->Unit)?>(null)}
@@ -198,56 +217,44 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
         filePicker.launch(arrayOf("*/*"))
     }
 
-    DisposableEffect(client) {onDispose {model.setPaneObscured(true)}}
+    DisposableEffect(client) {onDispose {model.setVisibleActivityPanes(null)}}
     val keyboardDensity=LocalDensity.current
     val keyboardInsets=WindowInsets.ime
     val keyboardVisible by remember(keyboardInsets,keyboardDensity) {derivedStateOf {keyboardInsets.getBottom(keyboardDensity)>0}}
-    // Follow where the keyboard is heading, not its animated inset: the inset stays above zero until
-    // the hide animation ends, which left the toolbar showing after the keyboard was gone.
-    @OptIn(ExperimentalLayoutApi::class) val keyboardShown=WindowInsets.isImeVisible
-    val toolbarHidden=model.toolbarWithKeyboardOnly && !keyboardShown
-    // The auto-hidden toolbar's unclipped height (divider + key row until measured). Written during its
-    // measurement and read by the terminal's, so it is a plain holder rather than snapshot state.
-    val toolbarHeight=remember(keyboardDensity) {intArrayOf(with(keyboardDensity) {1.dp.roundToPx()+45.dp.roundToPx()})}
+    val tabWidth=currentTabWidth()
+    val fontSize=model.fontSizes.getValue(tabWidth.first)
+    val unfoldedFullScreen=isUnfoldedFullScreen()
+    val paneOrientation=currentPaneOrientation()
+    val multiplePanes=model.paneLayouts[paneOrientation]==true
+    val hasHinge=remember(context) {context.packageManager.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)}
+    val allowFloatingOverlay=unfoldedFullScreen && hasHinge
+    val showServer=model.servers.isEmpty() || (!connectionRequested && state.phase=="disconnected" && !client.hasScreen)
     val blocks=window?.blocks ?: if(state.phase=="preview") listOf(BlockItem("preview","Terminal")) else emptyList()
-    val chosen=displayedBlock.ifBlank {blocks.firstOrNull()?.id.orEmpty()}
-    val floating=if(model.minimizeFloatingPanes) window?.floatingPanes().orEmpty() else emptyList()
+    val requested=window?.layout?.firstOrNull {it.id==displayedBlock}
+    val visibleBlocks=window?.visiblePanes() ?: blocks
+    val chosen=displayedBlock.takeUnless {it.isBlank() || requested?.minimized==true}
+        ?: visibleBlocks.firstOrNull {it.id==state.selectedBlock}?.id.orEmpty().ifBlank {visibleBlocks.firstOrNull()?.id.orEmpty()}
+    val chosenBlock=blocks.firstOrNull {it.id==chosen}
+    val tiles=if(multiplePanes && unfoldedFullScreen) multiPaneTiles(window,chosen,allowFloatingOverlay) else null
+    val showAllFloating=model.minimizeFloatingPanes || (allowFloatingOverlay && tiles!=null)
+    val floating=window?.floatingPanes(minimizedOnly=!showAllFloating).orEmpty()
     val carouselBlocks=window?.carouselPanes(model.minimizeFloatingPanes,chosen) ?: blocks
+    val floatingOverlay=if(allowFloatingOverlay && tiles!=null) window?.visibleFloatingPlacements().orEmpty() else emptyList()
+    val floatingMotion=remember(client,displayedSession,window?.id) {FloatingPaneMotion()}
+    LaunchedEffect(floatingMotion,floatingMotion.restoring) {
+        val id=floatingMotion.restoring ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(3000)
+        if(floatingMotion.restoring==id) floatingMotion.restoring=null
+    }
+    var dockFloatingPane by remember(displayedSession,window?.id) {mutableStateOf<String?>(null)}
+    val activeFloating=window?.layout?.firstOrNull {it.id==chosen && it.floating && !it.minimized}
+        ?.takeIf {pane->floating.any {it.id==pane.id}}
     // Same enabling as the former tab bar: tabs and panes switch only once navigation settles.
     val tabsReady=state.connected && !state.creating && !changingSession
     val chromeVisible=state.connected || state.phase=="preview" || client.hasScreen
-    val tabEntries=windows.mapIndexed {index,w->
-        val pane=client.tabPaneIndex(w)
-        val block=w.blocks.getOrNull(pane)
-        val program=state.programs[block?.id] ?: ProgramIdentity.Loading
-        val floating=w.layout.filter {it.floating}.mapTo(hashSetOf()) {it.id}
-        TabEntry(w.id,program.tabTitle(w.label,block?.label.orEmpty(),index+1,state.titles[block?.id].orEmpty()),
-            listOfNotNull(if(w.blocks.size>1) "${w.blocks.size} panes" else null,state.directories[block?.id]?.takeIf {it.isNotBlank()}).joinToString(" · "),
-            client.tabPrograms(w),pane,(activityBadges.tabs[w.id] ?: 0)>0,w.blocks.any {it.id in state.workingBlocks},w.label,
-            w.blocks.map {b->
-                val running=state.programs[b.id] ?: ProgramIdentity.Loading
-                PaneEntry(b.id,running.paneTitle(b.label,state.titles[b.id].orEmpty()),state.directories[b.id].orEmpty(),b.label,running,b.id in floating,b.id in state.workingBlocks)
-            },w.layout)
-    }
-    val tabHold=remember {TabHoldState()}
-    var listHidden by rememberSaveable {mutableStateOf(false)}
-    var headerTop by remember {mutableFloatStateOf(0f)}
-    var headerHeight by remember {mutableIntStateOf(0)}
-    val latestTabs by rememberUpdatedState(tabEntries)
-    val titleHold=remember(client) {object: TitleHold {
-        override fun start(y: Float)=tabHold.start(y)
-        override fun move(y: Float)=tabHold.move(y)
-        override fun end() {
-            val index=tabHold.index(latestTabs.size)
-            tabHold.finish()
-            latestTabs.getOrNull(index)?.let {client.selectWindow(it.id)}
-        }
-    }}
-    val floatingActive=floating.any {it.id==chosen}
-    var hiddenFloating by rememberSaveable(displayedSession,window?.id) {mutableStateOf("")}
-    val controlled=state.controlled && ready && client.hasScreen && (!floatingActive || hiddenFloating!=chosen)
+    val controlled=state.controlled && ready && client.hasScreen
     fun currentCommandTarget() = TerminalCommandTarget.capture(client.state.value,client.navigationRequest.pending)
-    val commandsAvailable=TerminalCommandTarget.capture(state,navigation.pending)!=null && (!floatingActive || hiddenFloating!=chosen)
+    val commandsAvailable=TerminalCommandTarget.capture(state,navigation.pending)!=null
     fun openCommands() {
         if(!commandsAvailable || commandFlow!=null) return
         val target=currentCommandTarget() ?: return
@@ -274,19 +281,78 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
         restoreCommandIme=null
         if(target==currentCommandTarget() && controlled && view.isAttachedToWindow) view.keyboard()
     }
-    SideEffect {model.setPaneObscured((floatingActive && hiddenFloating==chosen) || model.activityVisible || picker.isNotEmpty() || preferencesOpen || networkSettings || servers || addServer || forwards || newSession || appearance || about || neovimSettings || toolbarSettings || controlSettings || sshKeysSettings || alerts || commandFlow!=null)}
-    fun openPane(id: String) {hiddenFloating="";client.selectBlock(id)}
-    fun minimizeFloating() {
-        hiddenFloating=chosen
-        window?.let {client.floatingNavigation.returnPane(displayedSession,it)}?.let(client::selectBlock)
+    val paneObscured=menu || commandFlow!=null || allPanesOpen || model.activityVisible || picker.isNotEmpty() || preferencesOpen || networkSettings || sshKeysSettings || servers || addServer || forwards || newSession || appearance || about || neovimSettings || toolbarSettings || controlSettings || alerts || closeTarget!=null || dockFloatingPane!=null
+    val zoomed=window?.zoomed.orEmpty()
+    val activityPaneIds=remember(chosen,tiles,floatingOverlay,zoomed) {activityPaneCandidates(chosen,tiles,floatingOverlay,zoomed)}
+    val display=client.displayLayout.collectAsState()
+    // Frame contents change far more often than which panes have something on screen.
+    val visibleActivityBlocks by remember(client,display,activityPaneIds,ready,paneObscured,state.selectedBlock) {
+        derivedStateOf<Set<String>>(structuralEqualityPolicy()) {
+            if(!ready || paneObscured) emptySet() else activityPaneIds.filterTo(mutableSetOf()) {id->
+                id==state.selectedBlock && display.value.hasScreen || id in client.paneFrames
+            }
+        }
     }
-    LaunchedEffect(navigation.id) {if(navigation.pending) hiddenFloating=""}
-    LaunchedEffect(model.minimizeFloatingPanes) {if(model.minimizeFloatingPanes && floatingActive) minimizeFloating()}
+    val activityServer=model.activeServer
+    val activityBadges=remember(model.activitySources,activityServer,displayedSession,windows,visibleActivityBlocks) {
+        ActivityBadgePolicy.route(model.activitySources,activityServer,displayedSession,windows,visibleActivityBlocks)
+    }
+    SideEffect {
+        model.setVisibleActivityPanes(visibleActivityBlocks.takeIf {it.isNotEmpty()}?.let {
+            WatchedPanes(activityServer.id,activityServer.endpoint,displayedSession,state.selectedBlock,it)
+        })
+    }
+    val tabEntries=windows.mapIndexed {index,w->
+        val pane=client.tabPaneIndex(w)
+        val block=w.blocks.getOrNull(pane)
+        val program=state.programs[block?.id] ?: ProgramIdentity.Loading
+        val floatingIds=w.layout.filter {it.floating}.mapTo(hashSetOf()) {it.id}
+        TabEntry(w.id,program.tabTitle(w.label,block?.label.orEmpty(),index+1,state.titles[block?.id].orEmpty()),
+            listOfNotNull(if(w.blocks.size>1) "${w.blocks.size} panes" else null,state.directories[block?.id]?.takeIf {it.isNotBlank()}).joinToString(" · "),
+            client.tabPrograms(w),pane,(activityBadges.tabs[w.id] ?: 0)>0,w.blocks.any {it.id in state.workingBlocks},w.label,
+            w.blocks.map {b->
+                val running=state.programs[b.id] ?: ProgramIdentity.Loading
+                PaneEntry(b.id,running.paneTitle(b.label,state.titles[b.id].orEmpty()),state.directories[b.id].orEmpty(),b.label,running,b.id in floatingIds,b.id in state.workingBlocks)
+            },w.layout)
+    }
+    val tabHold=remember {TabHoldState()}
+    var listHidden by rememberSaveable {mutableStateOf(false)}
+    var headerTop by remember {mutableFloatStateOf(0f)}
+    var headerHeight by remember {mutableIntStateOf(0)}
+    val latestTabs by rememberUpdatedState(tabEntries)
+    val titleHold=remember(client) {object: TitleHold {
+        override fun start(y: Float)=tabHold.start(y)
+        override fun move(y: Float)=tabHold.move(y)
+        override fun end() {
+            val index=tabHold.index(latestTabs.size)
+            tabHold.finish()
+            latestTabs.getOrNull(index)?.let {client.selectWindow(it.id)}
+        }
+    }}
+    fun openPane(id: String) {
+        client.selectBlock(id,null,keepTiled=tiles!=null,restoreMinimized=true)
+    }
+    fun restoreFloating(id: String) {
+        if(window?.layout?.any {it.id==id && it.floating && (it.minimized || tiles==null)}==true) floatingMotion.restoring=id
+        openPane(id)
+    }
+    fun minimizeFloating(id: String) {
+        val tab=window ?: return
+        val pane=tab.layout.firstOrNull {it.id==id && it.floating && !it.minimized} ?: return
+        if(client.minimizeFloating(displayedSession,tab.id,pane)) floatingMotion.capture(id)
+    }
+    LaunchedEffect(model.minimizeFloatingPanes) {
+        if(model.minimizeFloatingPanes && activeFloating!=null && tiles==null)
+            client.floatingNavigation.returnPane(displayedSession,window)?.let(client::selectBlock)
+    }
     SideEffect {window?.let {client.floatingNavigation.remember(displayedSession,it,chosen)}}
-    BackHandler(enabled=ready && model.minimizeFloatingPanes && !newSession && !appearance && !about && !neovimSettings && !alerts && floatingActive && hiddenFloating!=chosen && picker.isEmpty() && !preferencesOpen && !model.activityVisible) {minimizeFloating()}
+    BackHandler(enabled=ready && !newSession && !appearance && !about && !neovimSettings && !alerts && !allPanesOpen && commandFlow==null && closeTarget==null && activeFloating?.layerId?.isNotBlank()==true && picker.isEmpty() && !preferencesOpen && !model.activityVisible) {activeFloating?.let {minimizeFloating(it.id)}}
     val liveBlock=state.selectedBlock.ifBlank {if(state.phase=="preview") "preview" else ""}
     // The header's second line states what is wrong, with the one thing to do about it.
     val paused=connectionStatus(state.phase,model.networkAvailable).takeIf {blocks.isNotEmpty()}
+    fun closePaneTarget(block: BlockItem)=TerminalCloseTarget(state.selectedSession,block.id,
+        (state.programs[block.id] ?: ProgramIdentity.Loading).paneTitle(block.label,state.titles[block.id].orEmpty()),false,listOf(block.id))
+    LaunchedEffect(state.selectedSession) {closeTarget=null}
     // Settle first: every pane switch is briefly unowned before this device claims it.
     var viewing by remember {mutableStateOf(false)}
     LaunchedEffect(ready,client.hasScreen,state.controlled,chosen) {
@@ -326,24 +392,35 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
         openSession={picker="";tick();model.selectSessionTarget(it)},newSession={picker="";newSession=true},refreshSessions={client.refresh();model.refreshSessionDetails()},
         closeSession=model::closeSession,renameSession=model::renameSession)
     LaunchedEffect(palette) { model.updateTerminalTheme(palette) }
-    LaunchedEffect(state.phase) {if(state.connected || state.phase=="preview") showServer=false}
     LaunchedEffect(state.connected,state.selectedSession,state.selectedBlock,state.windows,navigation.pending) {
         client.openPreferredTerminal();client.rememberCurrentTerminal()
     }
-    LaunchedEffect(state.connected,state.selectedSession,window?.id,state.selectedBlock,carouselBlocks) {
+    LaunchedEffect(state.connected,state.selectedSession,window?.id,state.selectedBlock,carouselBlocks,tiles!=null) {
+        if(tiles!=null) return@LaunchedEffect
         val blocks=carouselBlocks
         val index=blocks.indexOfFirst {it.id==state.selectedBlock}
         if(index>=0 && blocks.size>1) client.prefetchPanes(listOf(blocks[Math.floorMod(index-1,blocks.size)].id,blocks[(index+1)%blocks.size].id).distinct())
     }
-    LaunchedEffect(ready,chosen,client.hasScreen,hiddenFloating) {if(ready && (!floatingActive || hiddenFloating!=chosen)) client.claimActivePane()}
-    LaunchedEffect(controlled,client.keyboardRequest,terminalView,commandFlow!=null) {
+    LaunchedEffect(ready,chosen,client.hasScreen) {if(ready) client.claimActivePane()}
+    LaunchedEffect(controlled,terminalView,commandFlow!=null) {
         if(controlled && commandFlow==null) {
             terminalView?.requestFocus()
             client.applySize()
-            if(client.keyboardRequest==displayedBlock && terminalView!=null) {terminalView?.keyboard();client.keyboardShown()}
         }
     }
-    val workspaceBackdrop=rememberBackdropCapture(commandFlow!=null || menu || forwards || preferencesOpen || servers || networkSettings || appearance || about || neovimSettings || toolbarSettings || controlSettings || sshKeysSettings || alerts || picker.isNotEmpty() || model.activityVisible)
+    val windowFocused=LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(controlled,client.keyboardRequest,terminalView,displayedBlock,menu,commandFlow!=null,windowFocused) {
+        val view=terminalView
+        if(windowFocused && !menu && commandFlow==null && controlled && view!=null && client.keyboardRequest.isNotEmpty() && client.keyboardRequest==displayedBlock) {
+            view.keyboard()
+            client.keyboardShown()
+        }
+    }
+    val workspaceBackdrop=rememberBackdropCapture(commandFlow!=null || allPanesOpen || menu || forwards || preferencesOpen || servers || addServer || networkSettings || appearance || about || neovimSettings || toolbarSettings || controlSettings || sshKeysSettings || alerts || picker.isNotEmpty() || model.activityVisible || dockFloatingPane!=null || closeTarget!=null)
+    if(workspaceBackdrop && tiles!=null) DisposableEffect(client) {
+        client.setMirrorObscured(true)
+        onDispose {client.setMirrorObscured(false)}
+    }
     Surface(Modifier.fillMaxSize().then(if(workspaceBackdrop) Modifier.hazeSource(workspaceHaze) else Modifier),color=MaterialTheme.colorScheme.background) {
         // Wide screens (an unfolded Fold, tablets): the tab list sits beside the terminal; maximize hides it.
         BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
@@ -366,7 +443,7 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
             SessionHeader(sessionStrip,currentSessionKey,state.connected,model.sessionTargets.isNotEmpty(),
                 blocks.map {state.programs[it.id] ?: ProgramIdentity.Loading},blocks.indexOfFirst {it.id==chosen}.coerceAtLeast(0),state.directories[displayedBlock].orEmpty(),{picker="sessions"},model::selectSessionTarget,model::jumpLastSession,
                 serverIcons=if(model.servers.size>1) model.sessionTargets.associate {it.key to it.server.icon}+(currentSessionKey to model.activeServer.icon) else emptyMap(),
-                working=chosen in state.workingBlocks,title=if(model.servers.isEmpty()) stringResource(R.string.app_name) else (state.programs[chosen] ?: ProgramIdentity.Loading).paneTitle(blocks.firstOrNull {it.id==chosen}?.label.orEmpty(),state.titles[chosen].orEmpty()),
+                working=chosen in state.workingBlocks,title=if(model.servers.isEmpty()) stringResource(R.string.app_name) else (state.programs[chosen] ?: ProgramIdentity.Loading).paneTitle(chosenBlock?.label.orEmpty(),state.titles[chosen].orEmpty()),
                 onTitleTap=if(tabsReady && windows.isNotEmpty()) {{picker="tabs"}} else null,
                 onTitleHold=if(tabsReady && windows.size>1) titleHold else null,
                 // Wide: the list shows tabs, so the header names the pane; phones keep the tab position.
@@ -391,7 +468,7 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
             if(tabHold.open) TabHoldList(tabHold,tabEntries,window?.id.orEmpty(),headerHeight,headerTop+headerHeight,hazeState=workspaceHaze)
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize()) {
-                    if(showServer || (state.phase=="disconnected"&&!client.hasScreen)) {
+                    if(showServer) {
                         Surface(Modifier.padding(12.dp),shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.surface) {
                             if(model.servers.isEmpty()) EmptyServerContent(onConnect={url->model.saveServer(null,"",url)},onMore={url->addEndpoint=url;addServer=true}) else Column(Modifier.padding(15.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                                 Text(stringResource(R.string.app_name),fontWeight=FontWeight.Bold,fontSize=20.sp)
@@ -401,16 +478,14 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
                                     keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri),shape=RoundedCornerShape(12.dp))
                                 connectionError?.let {Text(it,color=MaterialTheme.colorScheme.error,fontSize=11.sp)}
                                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                                    Button(onClick={connectionError=model.connect(endpoint)},enabled=state.phase!="connecting" && endpoint.isNotBlank()){Text("Connect")}
+                                    Button(onClick={connectionError=model.connect(endpoint)},enabled=endpoint.isNotBlank()){Text("Connect")}
                                     TextButton(onClick={servers=true}) {Text("Servers")}
-                                    if(state.connected || state.phase=="reconnecting") TextButton(onClick={model.disconnectServer(model.activeServerId)}){Text("Disconnect")}
-                                    else TextButton(onClick={model.previewServer(model.activeServerId)}){Text("Try preview")}
-                                    if(client.hasScreen) TextButton(onClick={showServer=false}){Text("Hide")}
+                                    TextButton(onClick={model.previewServer(model.activeServerId)}){Text("Try preview")}
                                 }
                             }
                         }
                     }
-                    if(blocks.isEmpty() && model.servers.isNotEmpty()) ConnectionNotice(state.phase,model.networkAvailable,client::retryNow)
+                    if(blocks.isEmpty() && model.servers.isNotEmpty()) ConnectionNotice(connectionPhase,model.networkAvailable,client::retryNow)
                     if(blocks.isEmpty() && state.connected && !state.creating && state.sessions.isEmpty()) {
                         EmptySessionContent(model.activeServer.label,ready,{newSession=true},Modifier.weight(1f).fillMaxWidth())
                     }
@@ -422,44 +497,75 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
                         color=MaterialTheme.colorScheme.onErrorContainer,fontSize=11.sp,maxLines=3,overflow=TextOverflow.Ellipsis)
                     if(blocks.isNotEmpty()) {
                         // Anything shown between the header and the terminal keeps the terminal below it.
-                        val headerOverlap=if(showServer || (state.phase=="disconnected" && !client.hasScreen) ||
+                        // Multi-pane layouts start cleanly beneath the header so pane borders and corner actions stay clear.
+                        val headerOverlap=if(tiles!=null || showServer ||
                             (state.error.isNotBlank() && state.phase !in listOf("connecting","reconnecting"))) 0 else headerHeight
-                        Box(Modifier.weight(1f).fillMaxWidth().underHeader(headerOverlap).padding(bottom=3.dp).travelling(travel)) {
-                        if(!floatingActive || hiddenFloating!=chosen) LiveTerminal(client,carouselBlocks,chosen,liveBlock,state.programs,controlled,fontSize.toFloat(),
-                            client::type,client::scroll,client::wheel,client::takeControl,client::scrollToBottom,client::resize,::openPane,{picker="tabs"},{view->terminalView=view;view.onOpenLink={url->
+                        Box(Modifier.weight(1f).fillMaxWidth().underHeader(headerOverlap).padding(bottom=3.dp).travelling(travel)
+                            .onPlaced {floatingMotion.workspaceOrigin=it.positionInWindow()}) {
+                        val onView: (TerminalView)->Unit={view->
+                            terminalView=view
+                            view.onOpenLink={url->
+                                val remotePath=TerminalLinks.filePath(url)
                                 val loopback=LoopbackLink.parse(url)
-                                if(loopback==null) PortForwards.openBrowser(context,url)
+                                if(remotePath!=null) {
+                                    if(ready && chosen==liveBlock && displayedSession.isNotBlank()) {
+                                        model.downloads.offer(FileDownloadTarget(model.activeServer,displayedSession,chosen,remotePath))
+                                    } else model.downloads.notice="Wait for this pane to connect before downloading its file."
+                                }
+                                else if(loopback==null) PortForwards.openBrowser(context,url)
                                 else if(ready && chosen==liveBlock && displayedSession.isNotBlank()) {
                                     val sourceServer=model.activeServer;val sourceSession=displayedSession
                                     withUploadNetwork({if(model.servers.any {it.id==sourceServer.id && it.endpoint==sourceServer.endpoint}) PortForwards.openLink(context,sourceServer,sourceSession,loopback)})
                                 }
                                 else PortForwards.notice="Wait for this pane to connect before forwarding its link."
-                            }},
-                            Modifier.fillMaxSize(),topOverlapPx=headerOverlap,onNewPane={client.createPane()},newPaneEnabled=ready && state.selectedSession.isNotBlank() && chosen.isNotBlank(),floatingDock=floating.isNotEmpty(),paneLayout=window?.layout.orEmpty(),titles=state.titles,directories=state.directories,hazeState=terminalHaze,captureBackdrop=floatingBackdrop || wheelBackdrop || readyBackdrop || model.images.state!=null,onImage=imageCommit,onPaste=::pasteClipboard,imeEnterSubmits=model.enterSubmits,tapOpensKeyboard=model.toolbarWithKeyboardOnly,
-                            onShortcut={shortcut-> when(shortcut) {
-                                TerminalShortcut.PreviousPane -> {client.swipePane(-1);true}
-                                TerminalShortcut.NextPane -> {client.swipePane(1);true}
-                                TerminalShortcut.PreviousSession -> {client.swipeSession(-1);true}
-                                TerminalShortcut.NextSession -> {client.swipeSession(1);true}
-                                TerminalShortcut.NewTab -> {client.createTab();true}
-                                TerminalShortcut.PanePicker -> {picker="panes";true}
-                                TerminalShortcut.SessionPicker -> {picker="sessions";true}
-                                TerminalShortcut.Keyboard -> {client.requestKeyboard();true}
-                            }})
-                        if(floatingActive && hiddenFloating==chosen) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
+                            }
+                        }
+                        val shortcutHandler: (TerminalShortcut)->Boolean={shortcut-> when(shortcut) {
+                            TerminalShortcut.PreviousPane -> {client.swipePane(-1);true}
+                            TerminalShortcut.NextPane -> {client.swipePane(1);true}
+                            TerminalShortcut.PreviousSession -> {client.swipeSession(-1);true}
+                            TerminalShortcut.NextSession -> {client.swipeSession(1);true}
+                            TerminalShortcut.NewTab -> {client.createTab();true}
+                            TerminalShortcut.PanePicker -> {picker="panes";true}
+                            TerminalShortcut.SessionPicker -> {picker="sessions";true}
+                            TerminalShortcut.Keyboard -> {client.requestKeyboard();true}
+                        }}
+                        val captureTerminal=floatingBackdrop || wheelBackdrop || readyBackdrop || model.images.state!=null
+                        if(carouselBlocks.isEmpty()) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                             Text("Floating panes minimized",style=SettingsType.detail,color=MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        else if(tiles!=null && window!=null) MultiPaneLayout(
+                            client,displayedSession,window.id,tiles,chosen,liveBlock,controlled,state.programs,state.mirrorWaiting,
+                            fontSize,onFocus={id,grid->client.selectBlock(id,grid,keepTiled=true)},
+                            onView=onView,onImage=imageCommit,onPaste=::pasteClipboard,imeEnterSubmits=model.enterSubmits,
+                            keyboardChrome={0},
+                            extendsUnderNavigation=false,hazeState=terminalHaze,captureBackdrop=captureTerminal,
+                            bottomPaddingDp=if(floating.isNotEmpty()) 28 else 6,
+                            splits=window.splits,zoomed=window.zoomed,paneActionsEnabled=ready,
+                            floatingPanes=floatingOverlay,allowFloat=allowFloatingOverlay && tiles.size>1,
+                            onMinimizeFloating=::minimizeFloating,onDockFloating={dockFloatingPane=it},
+                            onClosePane={id->blocks.firstOrNull {it.id==id}?.let {closeTarget=closePaneTarget(it)}},
+                            floatingMotion=floatingMotion,tapOpensKeyboard=model.toolbarWithKeyboardOnly,onShortcut=shortcutHandler,
+                        )
+                        else LiveTerminal(client,carouselBlocks,chosen,liveBlock,state.programs,controlled,fontSize,
+                            client::type,client::scroll,client::wheel,client::takeControl,client::scrollToBottom,client::resize,::openPane,{picker="tabs"},onView,
+                            Modifier.fillMaxSize(),topOverlapPx=headerOverlap,onNewPane={client.createPane()},newPaneEnabled=ready && state.selectedSession.isNotBlank() && chosen.isNotBlank(),floatingDock=floating.isNotEmpty(),paneLayout=window?.layout.orEmpty(),titles=state.titles,directories=state.directories,hazeState=terminalHaze,captureBackdrop=captureTerminal,onImage=imageCommit,onPaste=::pasteClipboard,imeEnterSubmits=model.enterSubmits,tapOpensKeyboard=model.toolbarWithKeyboardOnly,
+                            onShortcut=shortcutHandler,floatingMotion=floatingMotion)
 
                         // Paused input shows as a dimmed terminal; the header says why, so nothing covers the text.
-                        if(paused!=null) Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.background.copy(alpha=.5f)))
+                        if(paused!=null && tiles==null) Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.background.copy(alpha=.5f)))
                         ReadyNotice(state.connectionEpoch,controlled,ready,Modifier.align(Alignment.TopCenter).padding(top=with(LocalDensity.current) {headerOverlap.toDp()}).padding(8.dp),hazeState=terminalHaze,onVisibleChange={readyBackdrop=it})
-                        if((!floatingActive || hiddenFloating!=chosen) && model.neovimShortcutsEnabled && ready && chosen==liveBlock && chosen !in state.cachedPrograms && state.programs[chosen]?.kind==ProgramKind.NEOVIM && model.neovimShortcuts.isNotEmpty()) {
+                        if(carouselBlocks.isNotEmpty() && model.neovimShortcutsEnabled && ready && chosen==liveBlock && chosen !in state.cachedPrograms && state.programs[chosen]?.kind==ProgramKind.NEOVIM && model.neovimShortcuts.isNotEmpty()) {
                             NeovimShortcutButton(model.neovimShortcuts,keyTarget,controlled,
                                 onChoose={item,target->client.neovimShortcut(item,target)},onCustomize={neovimSettings=true},layout=model.neovimShortcutLayout,effect=model.neovimShortcutEffect,hapticsEnabled=model.neovimShortcutHaptics,hazeState=terminalHaze,onExpandedChange={wheelBackdrop=it},
                                 modifier=Modifier.fillMaxSize(),position=model.neovimShortcutPosition,onPosition=model::moveNeovimShortcut,bottomInset=if(floating.isNotEmpty()) 64.dp else 10.dp)
                         }
-                        if(floating.isNotEmpty()) FloatingPaneDock(floating,chosen.takeIf {floatingActive && hiddenFloating!=chosen},state.programs,state.titles,ready,
-                            ::openPane,::minimizeFloating,Modifier.align(Alignment.BottomEnd).padding(end=6.dp),directories=state.directories,hazeState=terminalHaze,onExpandedChange={floatingBackdrop=it})
+                        val minimizingId=floatingMotion.minimizing?.id
+                        MinimizingFloatingPane(floatingMotion,window?.layout?.any {it.id==minimizingId && it.minimized}==true)
+                        if(floating.isNotEmpty()) FloatingPaneDock(floating,activeFloating?.id,state.programs,state.titles,ready,
+                            ::restoreFloating,{activeFloating?.let {minimizeFloating(it.id)}},Modifier.matchParentSize(),
+                            directories=state.directories,hazeState=terminalHaze,onExpandedChange={floatingBackdrop=it},onDockBounds={floatingMotion.dockBounds=it},
+                            position=model.floatingDockPosition,onMove=model::moveFloatingDock,unread=activityBadges.panes,topOcclusion={headerOverlap})
                         }
                     } else Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp),contentAlignment=Alignment.Center) {
                         if(state.connected) Text("Choose a session, or start a new one.",fontFamily=MonoUi,fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -477,8 +583,20 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
                 }
                 model.images.state?.let {status->ImageUploadOverlay(status,model.images::retry,model.images::cancel,
                     modifier=Modifier.align(Alignment.BottomEnd).padding(horizontal=16.dp).padding(bottom=(if(state.connected && keyboardVisible) 66.dp else 16.dp)+(if(state.connected && floating.isNotEmpty()) 40.dp else 0.dp)),retryable=model.images.retryable,hazeState=terminalHaze)}
+                state.undoClose?.takeIf {ready && !paneObscured && it.serial!=dismissedUndo}?.let {close->
+                    Snackbar(
+                        modifier=Modifier.align(Alignment.BottomCenter).widthIn(max=380.dp).padding(horizontal=12.dp)
+                            .padding(bottom=if(keyboardVisible) 62.dp else 16.dp),
+                        action={TextButton(onClick={client.undoClose(close.serial)},
+                            colors=ButtonDefaults.textButtonColors(contentColor=SnackbarDefaults.actionColor)) {Text("Undo")}},
+                        dismissAction={IconButton(onClick={dismissedUndo=close.serial},
+                            modifier=Modifier.semantics {contentDescription="Dismiss Undo"}) {
+                            ChromeSymbol(ChromeIcon.CLOSE,Modifier.size(18.dp),LocalContentColor.current)
+                        }},
+                    ) {Text(if(close.tab) "Tab closed" else "Pane closed")}
+                }
                 // Loading feedback must not resize the terminal grid during navigation.
-                if(state.creating || navigation.pending || state.phase=="connecting" || state.phase=="reconnecting")
+                if(state.creating || navigation.pending)
                     LinearProgressIndicator(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(2.dp))
 
             }
@@ -489,40 +607,88 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
         }
     }
     // Sessions, tabs and panes share one card: the title opens it on the tabs, "sessions" one level up.
-    if(menu) ActionCard(ActionCardModel(
-        overline=listOf(switcher.session,switcher.server).filter {it.isNotBlank()}.joinToString(" · "),
-        title=(state.programs[chosen] ?: ProgramIdentity.Loading).paneTitle(blocks.firstOrNull {it.id==chosen}?.label.orEmpty(),state.titles[chosen].orEmpty()),
-        status=paused ?: if(!state.connected) state.phase.replaceFirstChar(Char::uppercaseChar) else if(controlled) "In control" else "Viewing only",
-        controlled=controlled && paused==null,size=client.screenDimensions?.let {"${it.first} × ${it.second}"}.orEmpty(),
-        ownership=if(client.hasScreen) CardAction(if(controlled) "Release" else "Take over",ChromeIcon.POINTER,
-            run=if(ready) ({if(controlled) client.releaseControl() else client.takeControl()}) else null) else null,
-        tiles=listOf(
-            CardAction("Paste",ChromeIcon.PASTE,run=if(controlled) ({pasteClipboard()}) else null),
-            CardAction("Image",ChromeIcon.IMAGE,run=if(controlled && model.images.state==null) ::chooseImage else null),
-            CardAction("Copy",ChromeIcon.COPY,run=if(client.hasScreen) ({
-                client.terminal.value?.let {screen->(getClipboard(model.getApplication()) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Rex terminal",screen.plainText()))}
-            }) else null),
-            // The key row's keyboard button only shows with the keyboard; mouse-mode apps take taps.
-            CardAction("Keyboard",ChromeIcon.KEYBOARD,run=if(ready && client.hasScreen) client::requestKeyboard else null)),
-        places=listOf(
-            CardAction("New session",ChromeIcon.ADD,run=if(ready) ({newSession=true}) else null),
-            CardAction("Commands",ChromeIcon.COMMANDS,run=if(commandsAvailable) ::openCommands else null),
-            CardAction("Attach file",ChromeIcon.FILE,run=if(controlled && model.images.state==null) ::chooseFile else null),
-            CardAction("Port forwarding",ChromeIcon.SERVER,run={forwards=true}),
-            // One server that is connected needs no count.
-            CardAction("Servers",ChromeIcon.SERVER,detail=if(model.servers.size>1 || model.connectedCount==0) "${model.connectedCount} connected" else "",run={servers=true})),
-        preferences={preferencesOpen=true},
-        // The pane in front of you; a tab's only pane takes the tab with it, so it says so.
-        close=RowManager(RowsState(),switcher).close(if(blocks.size>1) paneKey(chosen) else tabKey(window?.id.orEmpty()))
-            ?.let {CardClose(if(blocks.size>1) "Close pane" else "Close tab",it.question,it.detail,if(ready) it.run else null)}),onClose={menu=false},hazeState=workspaceHaze)
+    if(menu) {
+        val showProgramResume=ready && chosenBlock!=null && chosen==liveBlock && state.supportsProgramResume
+        if(showProgramResume) {
+            DisposableEffect(client,state.selectedSession,liveBlock,state.connectionEpoch,state.navigationId) {
+                client.watchProgramResume(state,true)
+                onDispose {client.watchProgramResume(state,false)}
+            }
+        }
+        ActionCard(ActionCardModel(
+            overline=listOf(switcher.session,switcher.server).filter {it.isNotBlank()}.joinToString(" · "),
+            title=(state.programs[chosen] ?: ProgramIdentity.Loading).paneTitle(chosenBlock?.label.orEmpty(),state.titles[chosen].orEmpty()),
+            status=paused ?: if(!state.connected) state.phase.replaceFirstChar(Char::uppercaseChar) else if(controlled) "In control" else "Viewing only",
+            controlled=controlled && paused==null,size=client.screenDimensions?.let {"${it.first} × ${it.second}"}.orEmpty(),
+            ownership=if(client.hasScreen) CardAction(if(controlled) "Release" else "Take over",ChromeIcon.POINTER,
+                run=if(ready) ({if(controlled) client.releaseControl() else client.takeControl()}) else null) else null,
+            tiles=listOf(
+                CardAction("Paste",ChromeIcon.PASTE,run=if(controlled) ({pasteClipboard()}) else null),
+                CardAction("Image",ChromeIcon.IMAGE,run=if(controlled && model.images.state==null) ::chooseImage else null),
+                CardAction("Copy",ChromeIcon.COPY,run=if(client.hasScreen) ({
+                    client.terminal.value?.let {screen->(getClipboard(model.getApplication()) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Rex terminal",screen.plainText()))}
+                }) else null),
+                // The key row's keyboard button only shows with the keyboard; mouse-mode apps take taps.
+                CardAction("Keyboard",ChromeIcon.KEYBOARD,run=if(ready && client.hasScreen) client::requestKeyboard else null)),
+            places=listOf(
+                CardAction("New session",ChromeIcon.ADD,run=if(ready) ({newSession=true}) else null),
+                CardAction("All panes",ChromeIcon.SEARCH,run=if(model.connectedCount>0) ({allPanesOpen=true}) else null),
+                CardAction("Commands",ChromeIcon.COMMANDS,run=if(commandsAvailable) ::openCommands else null),
+                CardAction("Attach file",ChromeIcon.FILE,run=if(controlled && model.images.state==null) ::chooseFile else null),
+                CardAction("Port forwarding",ChromeIcon.SERVER,run={forwards=true}),
+                // One server that is connected needs no count.
+                CardAction("Servers",ChromeIcon.SERVER,detail=if(model.servers.size>1 || model.connectedCount==0) "${model.connectedCount} connected" else "",run={servers=true})),
+            preferences={preferencesOpen=true},
+            // The pane in front of you; a tab's only pane takes the tab with it, so it says so.
+            close=RowManager(RowsState(),switcher).close(if(blocks.size>1) paneKey(chosen) else tabKey(window?.id.orEmpty()))
+                ?.let {CardClose(if(blocks.size>1) "Close pane" else "Close tab",it.question,it.detail,if(ready) it.run else null)},
+            showProgramResume=showProgramResume,
+            programResume=state.programResume),onClose={menu=false},hazeState=workspaceHaze)
+    }
     if(picker.isNotEmpty()) Switcher(switcher,onClose={picker=""},sessionsFirst=picker=="sessions",hazeState=workspaceHaze)
+    if(allPanesOpen) SheetCard("All panes","Close all panes",onClose={allPanesOpen=false},workspaceHaze) {
+        DisposableEffect(model) {
+            model.showPaneCatalog(true)
+            onDispose {model.showPaneCatalog(false)}
+        }
+        Column(Modifier.fillMaxWidth().heightIn(max=sheetBodyMax(600.dp))) {
+            AllPanesPage(model.paneCatalogSources,model.activeServerId,displayedSession,chosen,
+                {allPanesOpen=false},model::refreshPaneCatalog) {target->
+                model.openCatalogPane(target).also {opened->if(opened) allPanesOpen=false}
+            }
+        }
+    }
+    dockFloatingPane?.let {id->
+        if(window!=null && window.layout.any {it.id==id && it.floating && !it.minimized}) {
+            val anchors=window.tiledPanes().filter {it.id!=id}
+            DockPaneDialog(anchors,state.programs,state.titles,ready,
+                onDock={anchor,split->client.editTerminal(displayedSession,window.id,id,"dock_pane",anchor=anchor,split=split)},
+                onClose={dockFloatingPane=null})
+        }
+    }
+    LaunchedEffect(window?.layout,dockFloatingPane) {
+        if(window?.layout?.any {it.id==dockFloatingPane && it.floating && !it.minimized}!=true) dockFloatingPane=null
+    }
+    closeTarget?.let {target->
+        KitDialog(onDismissRequest={closeTarget=null},title={Text(if(target.tab) "Close tab?" else "Close pane?")},
+            text={Text(if(state.supportsUndoClose) "Close “${target.label}”? Rex can keep the running programs available briefly for Undo."
+                else if(target.tab) "Close “${target.label}”? This ends every program in its ${target.blocks.size} pane${if(target.blocks.size==1) "" else "s"}."
+                else "Close “${target.label}”? This ends the program running in this pane.")},
+            confirmButton={TextButton(enabled=ready,onClick={closeTarget=null
+                menu=false
+                if(target.tab) client.closeTab(target.session,target.id,target.blocks) else client.closePane(target.session,target.id)
+            }) {Text("Close",color=MaterialTheme.colorScheme.error)}},
+            dismissButton={TextButton(onClick={closeTarget=null}) {Text("Cancel")}})
+    }
     if(model.activityVisible) ActivitySheet(model.activitySources,model::refreshActivity,model::openActivity,onClose={model.showActivity(false)},onSeen=model::markActivitySeen,onMarkAll=model::markAllActivitySeen,hazeState=workspaceHaze)
     NetworkPrompts()
     if(sshKeysSettings) SshKeysSheet(onClose={sshKeysSettings=false},hazeState=workspaceHaze)
     if(networkSettings) NetworkSheet(model.activeServer,state.connected,hazeState=workspaceHaze) {networkSettings=false}
     if(preferencesOpen) PreferencesSheet(onClose={preferencesOpen=false},
         appearance=model.appearance,onAppearance=model::changeAppearance,onColors={preferencesOpen=false;appearance=true},
-        fontSize=fontSize,onFontSize=model::changeFontSize,keepScreenAwake=model.keepScreenAwake,onKeepScreenAwake=model::changeKeepScreenAwake,
+        fontSize=fontSize,onFontSize={model.changeFontSize(tabWidth.first,it)},
+        multiPane=multiplePanes,onMultiPane={model.changePaneLayout(paneOrientation,it)},showMultiPane=unfoldedFullScreen,
+        keepScreenAwake=model.keepScreenAwake,onKeepScreenAwake=model::changeKeepScreenAwake,
         arrowJoystickEnabled=model.arrowJoystickEnabled,onArrowJoystick=model::changeArrowJoystick,shortcutGesture=model.shortcutGesture,onShortcutGesture=model::changeShortcutGesture,
         toolbarKeys=model.toolbarKeys,onToolbar={preferencesOpen=false;toolbarSettings=true},onNeovim={preferencesOpen=false;neovimSettings=true},
         minimizeFloatingPanes=model.minimizeFloatingPanes,onMinimizeFloatingPanes=model::changeMinimizeFloatingPanes,
@@ -536,6 +702,9 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
         layout=model.neovimShortcutLayout,onLayout=model::changeNeovimShortcutLayout,effect=model.neovimShortcutEffect,onEffect=model::changeNeovimShortcutEffect,
         hapticsEnabled=model.neovimShortcutHaptics,onHaptics=model::changeNeovimShortcutHaptics,hazeState=workspaceHaze)
     if(model.images.notice.isNotEmpty()) KitDialog(onDismissRequest={model.images.notice=""},title={Text("File upload")},text={Text(model.images.notice)},confirmButton={TextButton(onClick={model.images.notice=""}) {Text("OK")}})
+    FileDownloadDialogs(model.downloads) {action->
+        withUploadNetwork(action) {model.downloads.notice="Allow local network access to download from this server."}
+    }
     if(about) AboutSheet(hazeState=workspaceHaze) {about=false}
     if(alerts) BackgroundAlertsDialog(model,hazeState=workspaceHaze) {alerts=false}
     activeCommands?.let {flow->
@@ -579,17 +748,85 @@ private data class CommandFlow(val target: TerminalCommandTarget,val restoreIme:
     if(newSession) NewSessionDialog(model.activeServer.label,ready,client::createSession) {newSession=false}
 
 }
+
+@Composable private fun AppGestureBarContrast(useDarkHandle: Boolean) {
+    val window=LocalActivity.current?.window ?: return
+    LaunchedEffect(window,useDarkHandle) {
+        WindowCompat.getInsetsController(window,window.decorView).isAppearanceLightNavigationBars=useDarkHandle
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable internal fun KeyboardToolbarTheme(
+    enabled: Boolean,
+    coverNavigation: Boolean=false,
+    ime: WindowInsets=WindowInsets.ime,
+    source: WindowInsets=WindowInsets.imeAnimationSource,
+    target: WindowInsets=WindowInsets.imeAnimationTarget,
+    navigation: WindowInsets=WindowInsets.navigationBars,
+    content: @Composable ()->Unit,
+) {
+    val navigationPadding=if(coverNavigation) Modifier.windowInsetsPadding(navigation.only(WindowInsetsSides.Bottom)) else Modifier
+    val appDark=LocalTerminalPalette.current.dark
+    if(!enabled || Build.VERSION.SDK_INT<Build.VERSION_CODES.S) {
+        if(coverNavigation) AppGestureBarContrast(!appDark)
+        Box(navigationPadding) {content()}
+        return
+    }
+    val context=LocalContext.current
+    val configuration=LocalConfiguration.current
+    val dark=isSystemInDarkTheme()
+    val systemColors=remember(context,configuration,dark) {
+        if(dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+    }
+    val appColors=MaterialTheme.colorScheme
+    val density=LocalDensity.current
+    // Keep the fade in step with the keyboard's movement.
+    val blend by remember(ime,source,target,navigation,density) {
+        derivedStateOf {
+            val nav=navigation.getBottom(density)
+            val current=(ime.getBottom(density)-nav).coerceAtLeast(0)
+            val before=(source.getBottom(density)-nav).coerceAtLeast(0)
+            val after=(target.getBottom(density)-nav).coerceAtLeast(0)
+            when {
+                current==0 -> 0f
+                before>0 && after>0 -> 1f
+                else -> (current.toFloat()/maxOf(1,before,after)).coerceAtMost(1f)
+            }
+        }
+    }
+    val toolbarColors=when(blend) {
+        0f -> appColors
+        1f -> systemColors
+        else -> appColors.copy(
+            surface=lerp(appColors.surface,systemColors.surface,blend),
+            surfaceVariant=lerp(appColors.surfaceVariant,systemColors.surfaceVariant,blend),
+            surfaceContainer=lerp(appColors.surfaceContainer,systemColors.surfaceContainer,blend),
+            onSurface=lerp(appColors.onSurface,systemColors.onSurface,blend),
+            onSurfaceVariant=lerp(appColors.onSurfaceVariant,systemColors.onSurfaceVariant,blend),
+            primary=lerp(appColors.primary,systemColors.primary,blend),
+            onPrimary=lerp(appColors.onPrimary,systemColors.onPrimary,blend),
+            outline=lerp(appColors.outline,systemColors.outline,blend),
+        )
+    }
+    val background=lerp(appColors.surface,systemColors.surfaceContainer,blend)
+    if(coverNavigation) AppGestureBarContrast(if(blend==0f) !appDark else background.luminance()>.18f)
+    MaterialTheme(colorScheme=toolbarColors) {
+        Box(Modifier.background(background).then(navigationPadding)) {content()}
+    }
+}
+
 private fun getClipboard(context: Context)=context.getSystemService(Context.CLIPBOARD_SERVICE)
 
 @Composable private fun LiveTerminal(client: RexConnection,blocks: List<BlockItem>,chosen: String,liveBlock: String,
     programs: Map<String,ProgramIdentity>,controlled: Boolean,fontSize: Float,
-    onInput: (String)->Unit,onScroll: (Int)->Unit,onWheel: (Int,Int,Int,Int,Int)->Unit,onActivate: ()->Unit,onBottom: ()->Unit,onDimensions: (Int,Int)->Unit,
+    onInput: (String)->Unit,onScroll: (Int)->Unit,onWheel: (Int,Int,Int,Int,Int)->Unit,onActivate: (Boolean)->Unit,onBottom: ()->Unit,onDimensions: (Int,Int)->Unit,
     onSelect: (String)->Unit,onPanes: ()->Unit,onView: (TerminalView)->Unit,modifier: Modifier=Modifier,
-    onNewPane: (()->Unit)?=null,newPaneEnabled: Boolean=true,floatingDock: Boolean=false,paneLayout: List<PanePlacement> = emptyList(),titles: Map<String,String> = emptyMap(),directories: Map<String,String> = emptyMap(),hazeState: HazeState?=null,captureBackdrop: Boolean=false,onImage: (android.net.Uri,()->Unit)->Boolean={_,release->release();false},onPaste: ()->Boolean={false},onShortcut: (TerminalShortcut)->Boolean={false},imeEnterSubmits: Boolean=false,tapOpensKeyboard: Boolean=false,topOverlapPx: Int=0) {
+    onNewPane: (()->Unit)?=null,newPaneEnabled: Boolean=true,floatingDock: Boolean=false,paneLayout: List<PanePlacement> = emptyList(),titles: Map<String,String> = emptyMap(),directories: Map<String,String> = emptyMap(),hazeState: HazeState?=null,captureBackdrop: Boolean=false,onImage: (android.net.Uri,()->Unit)->Boolean={_,release->release();false},onPaste: ()->Boolean={false},onShortcut: (TerminalShortcut)->Boolean={false},imeEnterSubmits: Boolean=false,tapOpensKeyboard: Boolean=false,topOverlapPx: Int=0,floatingMotion: FloatingPaneMotion?=null) {
     val layout by client.displayLayout.collectAsState()
     val screen=client.screenForLayout(layout)
-    TerminalCarousel(blocks,chosen,liveBlock,screen,client.paneFrames,programs,controlled,fontSize,
-        onInput,onScroll,onWheel,onActivate,onBottom,onDimensions,onSelect,onPanes,onView,modifier,client::bindTerminalView,onMouseClick=client::click,mouseTarget=client::keyTarget,onImage=onImage,onPaste=onPaste,imageTarget=client::imageInputTarget,bottomControlsInset=if(floatingDock) 56.dp else 0.dp,paneLayout=paneLayout,titles=titles,directories=directories,hazeState=hazeState,captureBackdrop=captureBackdrop,onNewPane=onNewPane,newPaneEnabled=newPaneEnabled,onShortcut=onShortcut,imeEnterSubmits=imeEnterSubmits,tapOpensKeyboard=tapOpensKeyboard,topOverlapPx=topOverlapPx)
+    TerminalCarousel(blocks,chosen,liveBlock,screen,{client.paneFrames[it]},programs,controlled,fontSize,
+        onInput,onScroll,onWheel,onActivate,onBottom,onDimensions,onSelect,onPanes,onView,modifier,client::bindTerminalView,onMouseClick=client::click,mouseTarget=client::keyTarget,onImage=onImage,onPaste=onPaste,imageTarget=client::imageInputTarget,bottomControlsInset=if(floatingDock) 56.dp else 0.dp,paneLayout=paneLayout,titles=titles,directories=directories,hazeState=hazeState,captureBackdrop=captureBackdrop,onNewPane=onNewPane,newPaneEnabled=newPaneEnabled,onShortcut=onShortcut,imeEnterSubmits=imeEnterSubmits,tapOpensKeyboard=tapOpensKeyboard,topOverlapPx=topOverlapPx,floatingMotion=floatingMotion)
 }
 
 @Composable private fun BackgroundAlertsDialog(model: RexModel,hazeState: HazeState?=null,onClose: ()->Unit) {

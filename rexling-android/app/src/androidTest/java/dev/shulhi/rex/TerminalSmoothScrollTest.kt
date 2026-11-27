@@ -34,7 +34,7 @@ class TerminalSmoothScrollTest {
                 if(NativeBridge.awaitUpdate(handle,decoder.revision,500)>decoder.revision) {
                     val bytes=NativeBridge.readUpdate(handle,decoder.revision)
                     if(bytes.isNotEmpty()) {
-                        assertEquals("RXT7",bytes.take(4).toByteArray().toString(Charsets.US_ASCII))
+                        assertEquals("RXT8",bytes.take(4).toByteArray().toString(Charsets.US_ASCII))
                         val state=decoder.decode(bytes);found=state.phase=="preview" && state.screen!=null
                         if(found) assertTrue("Default cursor must blink after restoring a native snapshot",state.screen!!.cursorBlinking)
                     }
@@ -79,6 +79,25 @@ class TerminalSmoothScrollTest {
             before.recycle();after.recycle()
         }
     }
+    @Test fun applicationScrollReusesMovedRowsAndPreservesFixedRowsAndLinks() {
+        instrumentation.runOnMainSync {
+            val original=frame(50).copy(inputFlags=1,scroll=TerminalScroll(20,0,20))
+            val shifted=frame(51).lines.mapIndexed {y,cells->if(y==1 || y==18) original.lines[y] else cells}
+            val scrolled=original.copy(lines=shifted,cells=shifted.flatten())
+            val cached=view().apply {screen=original}
+            draw(cached).recycle()
+            for(next in listOf(scrolled,original)) {
+                val before=cached.recordedRowCount
+                cached.scrollByPixels(if(next===scrolled) -100f else 100f)
+                cached.screen=next
+                val reused=draw(cached)
+                val fresh=draw(view().apply {screen=next})
+                assertTrue("Reuse must preserve the pixels after scrolling in either direction",reused.sameAs(fresh))
+                assertTrue("Only new rows and the padded edges should be recorded",cached.recordedRowCount-before<=5)
+                reused.recycle();fresh.recycle()
+            }
+        }
+    }
     @Test fun tappingDuringMovementOnlyStopsItThenLinksUseTheSettledGrid() {
         instrumentation.runOnMainSync {
             val view=view();var opened="";view.onOpenLink={opened=it}
@@ -100,6 +119,41 @@ class TerminalSmoothScrollTest {
             val height=TerminalFonts(context).configure(Paint(),10f).cellHeight
             view.scrollByPixels(height/2);view.scrollByPixels(height/2)
             assertEquals(1,wheel);assertEquals(0,local);assertEquals(0f,view.scrollTranslation,0f)
+        }
+    }
+
+    @Test fun inactivePaneScrollsAndASeparateTapFocusesIt() {
+        instrumentation.runOnMainSync {
+            val view=view().apply {controlled=false;interactive=false}
+            var focus=0;var local=0;var wheel=0
+            view.onFocusTap={focus++}
+            view.onActivate={error("An inactive tap must only focus its pane")}
+            view.onOpenLink={error("An inactive tap must only focus its pane")}
+            view.onScroll={local+=it}
+            view.onWheel={lines,_,_,_,_->wheel+=lines}
+
+            fun touch(action: Int,at: Long,y: Float,down: Long) {
+                val event=MotionEvent.obtain(down,at,action,5f,y,0)
+                try {assertTrue(view.onTouchEvent(event))} finally {event.recycle()}
+            }
+            fun drag(at: Long) {
+                val center=view.height/2f
+                touch(MotionEvent.ACTION_DOWN,at,center,at)
+                touch(MotionEvent.ACTION_MOVE,at+100,center+view.height/4f,at)
+                touch(MotionEvent.ACTION_UP,at+200,center+view.height/4f,at)
+            }
+            drag(100)
+            assertTrue(local<0)
+            assertEquals(0,focus)
+
+            view.screen=frame(180).copy(inputFlags=1)
+            drag(400)
+            assertTrue(wheel<0)
+            assertEquals(0,focus)
+
+            touch(MotionEvent.ACTION_DOWN,700,10f,700)
+            touch(MotionEvent.ACTION_UP,730,10f,700)
+            assertEquals(1,focus)
         }
     }
 }

@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.sp
 /** The kit's type, under the names the settings screens use. */
 internal object SettingsType {
     val title=Kit.title
+    val paneTitle=TextStyle(fontSize=13.sp,lineHeight=16.sp,fontWeight=FontWeight.SemiBold)
+    val paneDetail=TextStyle(fontSize=11.sp,lineHeight=14.sp,fontWeight=FontWeight.Normal)
     val row=Kit.rowText
     val body=TextStyle(fontSize=14.sp,lineHeight=20.sp)
     val detail=Kit.meta
@@ -48,6 +50,11 @@ internal object SettingsType {
             Column(Modifier.fillMaxWidth(),content=content)
         }
     }
+}
+
+@Composable internal fun SettingsCard(modifier: Modifier=Modifier,compact: Boolean=true,content: @Composable ()->Unit) {
+    Surface(modifier,shape=RoundedCornerShape(if(compact) 12.dp else 20.dp),
+        color=MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.45f),content=content)
 }
 
 @Composable internal fun SettingsDivider() {

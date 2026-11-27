@@ -1,17 +1,29 @@
 package dev.shulhi.rex
 
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.font.FontWeight
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.ui.draw.clipToBounds
+import dev.chrisbanes.haze.HazeState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -28,6 +40,7 @@ class PaneChromeTest {
     private lateinit var terminal: TerminalView
     private val selected=mutableListOf<String>()
     private var opened=0
+    private var scrolledToLatest=0
     private fun carousel(initial: String="a",count: Int=3,history: Boolean=false,titles: Map<String,String> = emptyMap(),directories: Map<String,String> = emptyMap(),colored: Boolean=false) {
         val blocks=listOf(BlockItem("a","shell"),BlockItem("b","shell"),BlockItem("c","shell")).take(count)
         val cells=if(colored) (0 until 60).flatMap {y->(0 until 80).map {x->TerminalCell(x,y,"",-1,if(x%2==0) 0xffff0000.toInt() else 0xff0000ff.toInt(),0,1)}} else emptyList()
@@ -35,14 +48,15 @@ class PaneChromeTest {
         ui.setContent {
             var selected by remember {mutableStateOf(initial)}
             MaterialTheme {
-                TerminalCarousel(blocks,selected,selected,screen,blocks.associate {it.id to screen},
+                TerminalCarousel(blocks,selected,selected,screen,{screen},
                     mapOf("a" to ProgramIdentity(ProgramKind.TERMINAL,"fish"),
                         "b" to ProgramIdentity(ProgramKind.CODEX,"Codex"),"c" to ProgramIdentity(ProgramKind.NEOVIM,"Neovim")),
-                    false,10f,{},{},{_,_,_,_,_->},{},{},{_,_->},{selected=it;this@PaneChromeTest.selected.add(it)},{opened++},{terminal=it},Modifier.size(320.dp,480.dp),paneLayout=listOf(PanePlacement("a",0f,0f,.5f,1f),PanePlacement("b",.5f,0f,.5f,.5f),PanePlacement("c",.5f,.5f,.5f,.5f)).filter {p->blocks.any {it.id==p.id}},titles=titles,directories=directories)
+                    false,10f,{},{},{_,_,_,_,_->},{},{scrolledToLatest++},{_,_->},{selected=it;this@PaneChromeTest.selected.add(it)},{opened++},{terminal=it},Modifier.size(320.dp,480.dp),paneLayout=listOf(PanePlacement("a",0f,0f,.5f,1f),PanePlacement("b",.5f,0f,.5f,.5f),PanePlacement("c",.5f,.5f,.5f,.5f)).filter {p->blocks.any {it.id==p.id}},titles=titles,directories=directories)
             }
         }
         ui.mainClock.autoAdvance=false
     }
+
     private fun badge()=ui.onNodeWithContentDescription("Pane switch indicator")
     @Test fun badgeNeverDisappearsOrChangesPaneAcrossTheAnimationHandoff() {
         carousel()
@@ -146,9 +160,13 @@ class PaneChromeTest {
     @Test fun theProgramLabelDoesNotOverlapTheReturnToLatestButton() {
         carousel(history=true)
         ui.runOnIdle {terminal.onPaneDrag?.invoke(-terminal.width*.4f,true)};ui.mainClock.advanceTimeByFrame()
-        val latest=ui.onNodeWithText("↓ Latest").fetchSemanticsNode().boundsInRoot
+        val latestButton=ui.onNodeWithContentDescription("Scroll to latest")
+            .assertHasClickAction().assertWidthIsEqualTo(48.dp).assertHeightIsEqualTo(48.dp)
+        val latest=latestButton.fetchSemanticsNode().boundsInRoot
         val program=badge().fetchSemanticsNode().boundsInRoot
         assertTrue("$latest overlaps $program",!latest.overlaps(program))
+        latestButton.performClick()
+        ui.runOnIdle {assertEquals(1,scrolledToLatest)}
     }
 
     @Test fun switchCaptionUsesTheTopBarTitleAndDirectoryOnSeparateLines() {
@@ -184,4 +202,30 @@ class PaneChromeTest {
         File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir,"pane-frosted-caption.png").outputStream().use {image.asAndroidBitmap().compress(Bitmap.CompressFormat.PNG,100,it)}
     }
 
+    @Test fun singlePaneCornerPillShowsSplitFloatDockAndCloseInOneRow() {
+        var floating by mutableStateOf(false)
+        val actions=mutableListOf<String>()
+        ui.setContent {MaterialTheme {
+            Box(Modifier.size(320.dp,380.dp)) {
+                PaneCornerActions(Modifier.align(Alignment.TopEnd),enabled=true,
+                    onSplit={actions+=it.label},onFloat=if(!floating) ({actions+="float";floating=true}) else null,
+                    onDock=if(floating) ({actions+="dock";floating=false}) else null,onClose={actions+="close"})
+            }
+        }}
+        ui.onNodeWithContentDescription("More pane actions").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Zoom pane").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Dock pane").assertDoesNotExist()
+        val buttons=listOf(PaneSplit.RIGHT.label,PaneSplit.BELOW.label,"Float pane","Close pane")
+            .map {ui.onNodeWithContentDescription(it).assertIsDisplayed()}
+        val bounds=buttons.map {it.fetchSemanticsNode().boundsInRoot}
+        for((left,right) in bounds.zipWithNext()) {
+            assertEquals(left.center.y,right.center.y,.5f)
+            assertTrue(left.right<=right.left)
+        }
+        buttons.take(3).forEach {it.performClick()}
+        ui.onNodeWithContentDescription("Float pane").assertDoesNotExist()
+        ui.onNodeWithContentDescription("Dock pane").performClick()
+        buttons.last().performClick()
+        ui.runOnIdle {assertEquals(listOf(PaneSplit.RIGHT.label,PaneSplit.BELOW.label,"float","dock","close"),actions)}
+    }
 }

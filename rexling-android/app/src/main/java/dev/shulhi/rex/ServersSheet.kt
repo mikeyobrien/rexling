@@ -5,28 +5,33 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** First run: the address is the only thing needed. The name comes from the host; the rest waits behind [onMore]. */
@@ -55,7 +60,6 @@ import kotlinx.coroutines.launch
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun ServersSheet(model: RexModel,hazeState: dev.chrisbanes.haze.HazeState?=null,onDismiss: ()->Unit) {
     var editing by remember {mutableStateOf<ServerProfile?>(null)}
     var editor by remember {mutableStateOf(false)}
@@ -95,34 +99,58 @@ import kotlinx.coroutines.launch
             }
         }
     }
-    if(editor) ServerEditor(editing,onClose={editor=false},onSave={label,endpoint,icon->model.saveServer(editing?.id,label,endpoint,icon)})
+    if(editor) ServerEditor(editing,onClose={editor=false},status=model.serverStatuses[editing?.id] ?: ServerStatus(),onSave={label,endpoint,icon->model.saveServer(editing?.id,label,endpoint,icon)})
 }
 
-@Composable internal fun ServerEditor(server: ServerProfile?,onClose: ()->Unit,onSave: (String,String,ServerIcon)->String?,initialEndpoint: String="") {
+@Composable internal fun ServerEditor(server: ServerProfile?,onClose: ()->Unit,status: ServerStatus=ServerStatus(),initialEndpoint: String="",onSave: (String,String,ServerIcon)->String?) {
     val networkStatus by NetworkSettings.status.collectAsState()
     val tailnetConnected=networkStatus.optJSONObject("tailscale")?.optString("BackendState")=="Running"
+    val savedRoute=remember(server?.endpoint) {NetworkSettings.route(server?.endpoint.orEmpty())}
+    val savedKey=remember(server?.endpoint) {NetworkSettings.selectedKey(server?.endpoint.orEmpty())}
     var name by remember(server?.id) {mutableStateOf(server?.label.orEmpty())}
     var endpoint by remember(server?.id) {mutableStateOf(server?.endpoint ?: initialEndpoint)}
     var icon by remember(server?.id) {mutableStateOf(server?.icon ?: ServerIcon.GLOBE)}
     var error by remember {mutableStateOf<String?>(null)}
     var route by remember(server?.id) {mutableStateOf(NetworkSettings.route(server?.endpoint ?: initialEndpoint))}
-    var selectedKey by remember(server?.id) {mutableStateOf(NetworkSettings.selectedKey(server?.endpoint.orEmpty()))}
+    var selectedKey by remember(server?.id) {mutableStateOf(savedKey)}
     var routesOpen by remember {mutableStateOf(false)}
     var networkOpen by remember {mutableStateOf(false)}
     var busy by remember {mutableStateOf(false)}
     val scope=rememberCoroutineScope()
+    val normalized=remember(endpoint) {runCatching {ServerProfile.normalizeEndpoint(endpoint)}.getOrNull()}
+    val ssh=normalized?.startsWith("ssh://")==true
+    val reachable=status.connected && normalized!=null && normalized==server?.endpoint &&
+        route==savedRoute && (!ssh || selectedKey==savedKey)
+    val checkAllowed=normalized!=null && !busy && !networkOpen
+    val checkingKey=selectedKey.takeIf {ssh}
+    var urlCheck by remember(normalized,route,checkingKey,checkAllowed,tailnetConnected) {
+        mutableStateOf<ServerUrlCheck>(ServerUrlCheck.Editing)
+    }
+    LaunchedEffect(normalized,route,checkingKey,checkAllowed,tailnetConnected,reachable) {
+        if(normalized==null || !checkAllowed || reachable) return@LaunchedEffect
+        urlCheck=ServerUrlCheck.Editing
+        delay(700)
+        if(route==ServerNetworkRoute.BUILTIN && !tailnetConnected) {
+            urlCheck=ServerUrlCheck.Error("Connect to built-in Tailscale first")
+        } else {
+            urlCheck=ServerUrlCheck.Checking
+            urlCheck=NetworkSettings.checkServer(normalized,route,checkingKey)
+        }
+    }
+    val urlState=if(reachable) ServerUrlCheck.Reachable(status.version) else urlCheck
     // Opened from a dialog, so it has to rise above it rather than dock beneath.
     if(networkOpen) CompositionLocalProvider(LocalSheetDock provides null) {NetworkSheet(onClose={networkOpen=false})}
     KitDialog(onDismissRequest={if(!busy) onClose()},title={Text(if(server==null) "Add server" else "Edit server",style=SettingsType.title)},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)) {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically) {
-                ServerIconPicker(icon,compact=true) {icon=it}
-                OutlinedTextField(name,{name=it;error=null},Modifier.weight(1f),label={Text("Name")},singleLine=true,textStyle=SettingsType.body)
+                ServerIconPicker(icon,compact=true,enabled=!busy) {icon=it}
+                OutlinedTextField(name,{name=it;error=null},Modifier.weight(1f),label={Text("Name")},singleLine=true,enabled=!busy,textStyle=SettingsType.body)
             }
-            OutlinedTextField(endpoint,{endpoint=it;error=null},Modifier.fillMaxWidth(),label={Text("Server URL")},singleLine=true,textStyle=SettingsType.body,
-                keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri),placeholder={Text("https://host.tailnet.ts.net",fontSize=11.sp)})
-            Text(if(endpoint.startsWith("ssh://")) "SSH to a host running Rex." else "Use an HTTPS address, or ssh://user@host.",style=SettingsType.detail,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            if(runCatching {ServerProfile.normalizeEndpoint(endpoint)}.isSuccess) Column(Modifier.fillMaxWidth().clip(Kit.row).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.5f)).padding(12.dp)) {
+            OutlinedTextField(endpoint,{endpoint=it;error=null},Modifier.fillMaxWidth(),label={Text("Server URL")},singleLine=true,enabled=!busy,
+                isError=urlState is ServerUrlCheck.Error,textStyle=SettingsType.body,
+                keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.Uri),placeholder={Text("https://host.tailnet.ts.net",fontSize=11.sp)},
+                supportingText={ServerUrlStatus(urlState)})
+            if(normalized!=null) Column(Modifier.fillMaxWidth().clip(Kit.row).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.5f)).padding(12.dp)) {
                 Text("Connection network",style=SettingsType.detail,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 Box {
                     TextButton(enabled=!busy,onClick={routesOpen=true},contentPadding=PaddingValues(horizontal=0.dp,vertical=4.dp)) {Text(route.label,style=SettingsType.row);Text(" ▾")}
@@ -135,10 +163,7 @@ import kotlinx.coroutines.launch
                     TextButton(onClick={networkOpen=true},contentPadding=PaddingValues(horizontal=0.dp,vertical=4.dp)) {Text(if(tailnetConnected) "Connected" else "Set up / sign in",style=SettingsType.detail)}
                 } else Text("Use this phone’s network and existing VPN.",style=SettingsType.detail,color=MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if(endpoint.startsWith("ssh://")) {
-                val normalized=runCatching {ServerProfile.normalizeEndpoint(endpoint)}.getOrNull()
-                if(normalized!=null) SshKeyEditor(selectedKey) {selectedKey=it}
-            }
+            if(ssh) SshKeyEditor(selectedKey,enabled=!busy) {selectedKey=it}
             error?.let {Text(it,color=MaterialTheme.colorScheme.error,fontSize=12.sp)}
         }
     },confirmButton={Button(onClick={
@@ -149,18 +174,76 @@ import kotlinx.coroutines.launch
         scope.launch {
             val previous=NetworkSettings.route(profile.endpoint)
             val previousKey=NetworkSettings.selectedKey(profile.endpoint)
-            val ssh=profile.endpoint.startsWith("ssh://")
-            error=runCatching {
-                NetworkSettings.saveRoute(profile.endpoint,requestedRoute) ?:
-                    (if(ssh) NetworkSettings.assignKey(profile.endpoint,requestedKey) else null) ?:
+            val isSsh=profile.endpoint.startsWith("ssh://")
+            var committed=false
+            try {
+                error=NetworkSettings.saveRoute(profile.endpoint,requestedRoute) ?:
+                    (if(isSsh) NetworkSettings.assignKey(profile.endpoint,requestedKey) else null) ?:
                     onSave(profile.label,profile.endpoint,profile.icon)
-            }.getOrElse {it.message ?: "Could not save server"}
-            if(error!=null) {
-                if(previous!=requestedRoute) NetworkSettings.saveRoute(profile.endpoint,previous)
-                if(ssh && previousKey!=NetworkSettings.selectedKey(profile.endpoint)) NetworkSettings.assignKey(profile.endpoint,previousKey)
+                committed=error==null
+            } catch(cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch(failure: Exception) {
+                error=failure.message ?: "Could not save server"
+            } finally {
+                if(!committed) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    if(previous!=requestedRoute) NetworkSettings.saveRoute(profile.endpoint,previous)
+                    if(isSsh && previousKey!=requestedKey) NetworkSettings.assignKey(profile.endpoint,previousKey)
+                }
+                busy=false
             }
-            busy=false;if(error==null) onClose()
+            if(committed) onClose()
         }
-    },enabled=endpoint.isNotBlank() && !busy) {Text(if(busy) "Saving…" else "Save & connect")}},
+    },enabled=endpoint.isNotBlank() && !busy) {Text(if(busy) "Saving…" else if(server==null) "Save & connect" else "Save")}},
         dismissButton={TextButton(enabled=!busy,onClick=onClose) {Text("Cancel")}})
+}
+
+@Composable private fun ServerUrlStatus(status: ServerUrlCheck) {
+    val colors=MaterialTheme.colorScheme
+    val green=if(LocalTerminalPalette.current.dark) Color(0xff73cd87) else Color(0xff217638)
+    when(status) {
+        ServerUrlCheck.Editing -> Text("HTTPS address or ssh://user@host",style=SettingsType.detail)
+        else -> Row(Modifier.padding(top=4.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+            when(status) {
+                ServerUrlCheck.Checking -> {
+                    CircularProgressIndicator(Modifier.size(14.dp),strokeWidth=1.5.dp,color=colors.onSurfaceVariant)
+                    Text("Checking…",style=SettingsType.detail,color=colors.onSurfaceVariant)
+                }
+                is ServerUrlCheck.Reachable -> {
+                    Box(Modifier.size(16.dp).border(1.dp,green,CircleShape),contentAlignment=Alignment.Center) {
+                        ChromeSymbol(ChromeIcon.CHECK,Modifier.size(10.dp),green)
+                    }
+                    Text(buildAnnotatedString {
+                        withStyle(SpanStyle(color=green)) {append("Reachable")}
+                        if(status.version.isNotBlank()) withStyle(SpanStyle(color=colors.onSurfaceVariant)) {
+                            append(" · Rex ${status.version}")
+                        }
+                    },style=SettingsType.detail)
+                }
+                is ServerUrlCheck.Error -> {
+                    Box(Modifier.size(14.dp).border(1.dp,colors.error,CircleShape),contentAlignment=Alignment.Center) {
+                        Text("!",style=SettingsType.paneDetail,color=colors.error)
+                    }
+                    Text("Can’t reach server · ${status.reason}",style=SettingsType.detail,color=colors.error)
+                }
+                ServerUrlCheck.Editing -> Unit
+            }
+        }
+    }
+}
+
+private enum class ServerConfirmation(val label: String) { DISCONNECT("Disconnect"), REMOVE("Remove") }
+
+@Composable private fun ServerConfirmationDialog(
+    server: ServerProfile,action: ServerConfirmation,onCancel: ()->Unit,onConfirm: ()->Unit,
+) {
+    AlertDialog(onDismissRequest=onCancel,title={Text("${action.label} server?")},
+        text={Text(when(action) {
+            ServerConfirmation.DISCONNECT -> "Disconnect from “${server.label}” on this phone?"
+            ServerConfirmation.REMOVE -> "Remove “${server.label}” from this phone?"
+        })},
+        confirmButton={TextButton(onClick=onConfirm) {
+            Text(action.label,color=if(action==ServerConfirmation.REMOVE) MaterialTheme.colorScheme.error else LocalContentColor.current)
+        }},
+        dismissButton={TextButton(onClick=onCancel) {Text("Cancel")}})
 }

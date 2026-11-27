@@ -1,13 +1,20 @@
 package dev.shulhi.rex
 
 import android.view.View
+import android.view.MotionEvent
 import android.view.WindowManager
+import android.content.res.Configuration
+import android.os.Build
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -15,6 +22,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performClick
+import dev.chrisbanes.haze.HazeState
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -36,6 +46,74 @@ class TerminalImeViewportTest {
                 (0 until rows).map {y->TerminalCell(0,y,"line $y",-1,0,0,1)})
         }
     }
+    @Test fun stackedPaneViewsKeepTheirHeightAndIdentityAcrossImeAndFocusChanges() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main)
+        lateinit var client: RexConnection
+        ui.runOnUiThread {client=RexConnection(context.applicationContext as android.app.Application,scope,"")}
+        val views=mutableMapOf<String,TerminalView>()
+        var covered by mutableIntStateOf(0)
+        var focused by mutableStateOf("a")
+        var expectedBottom=0
+        var headerHeightSaved=0
+        var headerOverlap=0
+        try {
+            ui.setContent {MaterialTheme {
+                val density=LocalDensity.current
+                val ime=WindowInsets(bottom=covered)
+                val navigation=WindowInsets(bottom=24.dp)
+                val navClearance=14.dp
+                val toolbarHeight=40.dp
+                Column(Modifier.width(400.dp).height(520.dp-with(density) {covered.toDp()}).consumeWindowInsets(ime)) {
+                    KeyboardCollapsingHeader(ime,navigation,{headerHeightSaved=it},onOverlap={headerOverlap=it},
+                        full={Spacer(Modifier.fillMaxWidth().height(54.dp))},
+                        compact={Spacer(Modifier.fillMaxWidth().height(40.dp))})
+                    Box(Modifier.weight(1f).fillMaxWidth().underWorkspaceHeader {headerOverlap}
+                        .windowInsetsPadding(WindowInsets(bottom=navClearance)).onGloballyPositioned {
+                            val paneMargins=with(density) {4.dp.roundToPx()+1.5.dp.roundToPx()}
+                            expectedBottom=it.positionInWindow().y.toInt()+it.size.height-paneMargins
+                        }) {
+                    MultiPaneLayout(client,"session","tab",
+                        listOf(PanePlacement("a",0f,0f,1f,.37f),PanePlacement("b",0f,.37f,1f,.63f)),
+                        focused,focused,true,emptyMap(),emptySet(),11f,
+                        onFocus={id,_->focused=id},onView={views[focused]=it},onImage={_,_->false},
+                        onPaste={false},imeEnterSubmits=false,
+                        keyboardChrome={with(density) {toolbarHeight.roundToPx()}},extendsUnderNavigation=true,
+                        navigationClearance=navClearance,hazeState=remember {HazeState()},captureBackdrop=false,
+                        ime=ime,navigation=navigation,headerHeightSaved={headerHeightSaved},headerOverlap={headerOverlap})
+                    }
+                    Spacer(Modifier.fillMaxWidth().keyboardRevealed(ime,navigation) {}.height(toolbarHeight))
+                }
+            }}
+            ui.waitForIdle()
+            ui.onNodeWithContentDescription("Focus pane").performClick()
+            ui.waitForIdle()
+            val original=ui.runOnIdle {
+                val bottom=views.getValue("b")
+                val position=IntArray(2)
+                bottom.getLocationInWindow(position)
+                assertTrue("The bottom pane keeps its workspace margin",
+                    kotlin.math.abs(expectedBottom-position[1]-bottom.height)<=1)
+                views.mapValues {(_,view)->view to view.height}
+            }
+            assertEquals(setOf("a","b"),original.keys)
+            for(inset in listOf(0,19,53,99,151,223,267,101,0)) {
+                ui.runOnIdle {covered=inset}
+                ui.waitForIdle()
+                ui.onNodeWithContentDescription("Focus pane").performClick()
+                ui.waitForIdle()
+                ui.runOnIdle {
+                    for((id,pair) in original) {
+                        assertSame("Focus must keep pane $id mounted",pair.first,views[id])
+                        assertEquals("Keyboard must preserve the grid height of pane $id",pair.second,views[id]!!.height)
+                    }
+                }
+            }
+        } finally {
+            ui.runOnIdle {client.close()}
+        }
+    }
+
     @Test fun paneControlHandoffDoesNotChangeTheKeyboardHeight() {
         lateinit var outgoing: TerminalView;lateinit var incoming: TerminalView
         ui.setContent {Row(Modifier.fillMaxSize()) {
@@ -65,6 +143,53 @@ class TerminalImeViewportTest {
                 assertTrue(incoming.hasFocus())
             }
         } finally {ui.runOnIdle {sampling=false;android.view.Choreographer.getInstance().removeFrameCallback(sampler);incoming.hideKeyboard()}}
+    }
+    @Test fun minimizingAFloatingPaneKeepsItsEditorUntilTheTiledEditorIsServed() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main)
+        lateinit var client: RexConnection
+        ui.runOnUiThread {client=RexConnection(context.applicationContext as android.app.Application,scope,"")}
+        val tiled=listOf(PanePlacement("a",0f,0f,1f,1f))
+        var floating by mutableStateOf(listOf(PanePlacement("float",.2f,.2f,.6f,.6f,floating=true)))
+        var focused by mutableStateOf("float")
+        var live by mutableStateOf("float")
+        val views=mutableMapOf<String,TerminalView>()
+        val frame=TerminalScreen(40,20,2,2,-1,0,emptyList())
+        try {
+            ui.setContent {MaterialTheme {
+                MultiPaneLayout(client,"session","tab",tiled,focused,live,live.isNotBlank(),emptyMap(),emptySet(),11f,
+                    onFocus={_,_->},onView={view->view.screen=frame;views[live]=view},
+                    onImage={_,_->false},onPaste={false},imeEnterSubmits=false,
+                    keyboardChrome={0},extendsUnderNavigation=false,hazeState=remember {HazeState()},captureBackdrop=false,
+                    floatingPanes=floating)
+            }}
+            val outgoing=ui.runOnIdle {views.getValue("float").also {it.requestFocus()}}
+            val inputMethod=requireNotNull(context.getSystemService(android.view.inputmethod.InputMethodManager::class.java))
+            ui.waitUntil(7000) {ui.runOnIdle {outgoing.hasWindowFocus() && inputMethod.isActive(outgoing)}}
+            ui.runOnIdle {outgoing.keyboard()}
+            fun keyboardHeight(view: TerminalView) =
+                ViewCompat.getRootWindowInsets(view)?.getInsets(WindowInsetsCompat.Type.ime())?.bottom ?: 0
+            ui.waitUntil(7000) {keyboardHeight(outgoing)>0}
+            ui.runOnIdle {
+                floating=emptyList()
+                focused="a"
+                live=""
+            }
+            ui.runOnIdle {
+                assertTrue("The outgoing editor must stay attached and focused during the navigation gap",
+                    outgoing.isAttachedToWindow && outgoing.hasFocus())
+                assertFalse(outgoing.controlled)
+                assertTrue(keyboardHeight(outgoing)>0)
+                live="a"
+            }
+            val incoming=ui.runOnIdle {views.getValue("a").also {it.requestFocus()}}
+            ui.waitUntil(5000) {!outgoing.isAttachedToWindow}
+            ui.runOnIdle {
+                assertTrue(incoming.hasFocus())
+                assertTrue(keyboardHeight(incoming)>0)
+                incoming.hideKeyboard()
+            }
+        } finally {ui.runOnIdle {client.close()}}
     }
     @Test fun keyboardAnimationKeepsTheGridAndCachedRowsStable() {
         var covered by mutableIntStateOf(0);var legacy by mutableStateOf(true)
@@ -204,13 +329,14 @@ class TerminalImeViewportTest {
             ui.waitForIdle();ui.runOnIdle {assertEquals(height,view.height);assertEquals(count,dimensions.size)}
         } finally {ui.runOnIdle {view.hideKeyboard()}}
     }
-    @Test fun hiddenClaudeCursorPansAboveTheKeyboardWithoutResizingTheGrid() {
+    @Test fun hiddenPiCursorPansAboveTheKeyboardWithoutResizingTheGrid() {
         val sizes=mutableListOf<Pair<Int,Int>>();lateinit var view:TerminalView
+        val program=ProgramIdentity.resolve(listOf("/opt/pi-coding-agent/pi"))
         var focus by mutableStateOf<TerminalKeyboardFocus?>(null)
         ui.setContent {MaterialTheme {
             Box(Modifier.width(320.dp).height(300.dp).clipToBounds()) {
                 AndroidView(factory={TerminalView(it).also {v->
-                    view=v;v.allowHiddenCursorInput=true;v.onKeyboardFocus={focus=it}
+                    view=v;v.allowHiddenCursorInput=program.supportsHiddenCursorInput;v.onKeyboardFocus={focus=it}
                     v.onDimensions={cols,rows->sizes+=cols to rows;v.screen=TerminalScreen(cols,rows,null,null,-1,0,emptyList(),inputFlags=7,cursorAnchorX=2,cursorAnchorY=rows-2)}
                 }},modifier=Modifier.fillMaxSize().terminalImeViewport(WindowInsets(bottom=400),WindowInsets(0,0,0,0)) {focus},update={focus=it.keyboardFocus})
             }
@@ -218,10 +344,66 @@ class TerminalImeViewportTest {
         ui.waitForIdle();var count=0
         ui.runOnIdle {
             count=sizes.size;assertNull(view.screen!!.cursorY);assertNotNull(view.keyboardFocus)
-            assertTrue("Hidden Claude prompt must pan above the keyboard",terminalImePan(view.keyboardFocus,view.height-400,400)>0)
+            assertTrue("Hidden Pi prompt must pan above the keyboard",terminalImePan(view.keyboardFocus,view.height-400,400)>0)
         }
         ui.runOnIdle {view.screen=view.screen!!.copy(cursorAnchorY=view.screen!!.rows-3)}
         ui.waitForIdle();ui.runOnIdle {assertEquals(count,sizes.size)}
+    }
+
+    @Test fun draggingAnImePannedMenuRevealsItsClippedRowsWithoutResizing() {
+        var covered by mutableIntStateOf(0)
+        var focus by mutableStateOf<TerminalKeyboardFocus?>(null)
+        val sizes=mutableListOf<Pair<Int,Int>>()
+        lateinit var view: TerminalView
+        var viewportTop=0f
+        var wheelLines=0
+        val headerOverlap=32
+        val pan=TerminalImePanState()
+        fun terminalTop(): Int = IntArray(2).also {view.getLocationInWindow(it)}[1]
+        ui.setContent {
+            val height=480.dp-with(LocalDensity.current) {covered.toDp()}
+            Box(Modifier.width(320.dp).height(height).clipToBounds()
+                .onGloballyPositioned {viewportTop=it.positionInWindow().y}) {
+                AndroidView(factory={TerminalView(it).also {terminal->
+                    view=terminal
+                    terminal.allowHiddenCursorInput=ProgramIdentity.resolve(listOf("codex")).supportsHiddenCursorInput
+                    terminal.onKeyboardFocus={focus=it}
+                    terminal.keyboardPan=pan
+                    terminal.onWheel={lines,_,_,_,_->wheelLines+=lines}
+                    terminal.onDimensions={cols,rows->
+                        sizes+=cols to rows
+                        val menu=listOf("Update available","1. Update now","2. Skip","3. Skip until next version")
+                        val cells=menu.mapIndexed {index,text->TerminalCell(0,index+1,text,-1,0,0,1)}
+                        terminal.screen=TerminalScreen(cols,rows,null,null,-1,0,cells,inputFlags=7,cursorAnchorX=2,cursorAnchorY=rows-2)
+                    }
+                }},modifier=Modifier.fillMaxSize().terminalImeViewport(WindowInsets(bottom=covered),WindowInsets(0,0,0,0),
+                    headerOverlap={if(covered>0) headerOverlap else 0},pan=pan) {focus})
+            }
+        }
+        val count=ui.runOnIdle {sizes.size}
+        ui.runOnIdle {covered=280}
+        val automaticTop=ui.runOnIdle {terminalTop().also {assertTrue(it<viewportTop)}}
+        val distance=(viewportTop+headerOverlap-automaticTop).toInt()
+        fun drag(delta: Int) {
+            val down=android.os.SystemClock.uptimeMillis()
+            val start=if(delta>0) 40f else 40f-delta
+            val end=start+delta
+            fun send(action: Int,time: Long,y: Float) {
+                val event=MotionEvent.obtain(down,down+time,action,40f,y,0)
+                try {view.onTouchEvent(event)} finally {event.recycle()}
+            }
+            send(MotionEvent.ACTION_DOWN,0,start)
+            send(MotionEvent.ACTION_MOVE,50,end)
+            send(MotionEvent.ACTION_UP,100,end)
+        }
+        ui.runOnIdle {drag(distance)}
+        ui.runOnIdle {assertEquals(viewportTop+headerOverlap,terminalTop().toFloat(),1f)}
+        ui.runOnIdle {drag(-distance)}
+        ui.runOnIdle {
+            assertEquals(automaticTop,terminalTop())
+            assertEquals(count,sizes.size)
+            assertEquals(0,wheelLines)
+        }
     }
 
 }
