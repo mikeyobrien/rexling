@@ -175,21 +175,52 @@ pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_readUpdateInto(
         _=>{let _=env.throw_new("java/lang/IllegalStateException","Native update failed");0}}
 }
 
-/// Whether every RGBA pixel in a stretch of a direct buffer is opaque. Opaque pictures can be
-/// handed to a bitmap as they are; scanning a video frame from Kotlin costs more than drawing it.
+/// Turns straight-alpha RGBA into the premultiplied RGBA an Android bitmap stores, in place.
+/// Returns whether every pixel was opaque, in which case nothing changed. Rounds as Skia does,
+/// so a picture looks the same as one Android premultiplied itself.
+fn premultiply(pixels: &mut [u8]) -> bool {
+    let pixels=pixels.as_chunks_mut::<4>().0;
+    if pixels.iter().all(|pixel|pixel[3]==255) {return true;}
+    for pixel in pixels {
+        let alpha=u32::from(pixel[3]);
+        if alpha==255 {continue;}
+        for channel in &mut pixel[..3] {
+            let scaled=u32::from(*channel)*alpha+128;
+            *channel=((scaled+(scaled>>8))>>8) as u8;
+        }
+    }
+    false
+}
+
+/// Readies a stretch of RGBA in a direct buffer to be copied into a bitmap as it is: 1 when
+/// every pixel is opaque, 0 when see-through pixels were premultiplied in place, -1 when the
+/// buffer could not be used and is untouched. A web page with rounded or see-through parts is
+/// millions of pixels per frame; converting them one by one in Kotlin took over 100 ms.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_opaquePixels(
+pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_premultiplyPixels(
     env: JNIEnv, _class: JClass, buffer: jni::objects::JByteBuffer, offset: jni::sys::jint, length: jni::sys::jint,
-) -> jni::sys::jboolean {
+) -> jni::sys::jint {
     let target=env.get_direct_buffer_address(&buffer).ok().zip(env.get_direct_buffer_capacity(&buffer).ok());
-    let opaque=target.is_some_and(|(address,capacity)| {
-        let (offset,length)=(offset.max(0) as usize,length.max(0) as usize);
-        if offset.checked_add(length).is_none_or(|end|end>capacity) {return false;}
+    target.and_then(|(address,capacity)| {
+        let (offset,length)=(usize::try_from(offset).ok()?,usize::try_from(length).ok()?);
+        if offset.checked_add(length).is_none_or(|end|end>capacity) {return None;}
         // The caller owns the buffer for the duration of this call, and the range is inside it.
-        let pixels=unsafe {std::slice::from_raw_parts(address.add(offset),length)};
-        pixels.as_chunks::<4>().0.iter().all(|pixel|pixel[3]==255)
-    });
-    u8::from(opaque)
+        let pixels=unsafe {std::slice::from_raw_parts_mut(address.add(offset),length)};
+        Some(i32::from(premultiply(pixels)))
+    }).unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod pixel_tests {
+    #[test]
+    fn see_through_pixels_are_premultiplied_and_opaque_pictures_are_left_alone() {
+        let mut opaque=[10,20,30,255,255,0,7,255];
+        assert!(super::premultiply(&mut opaque));
+        assert_eq!(opaque,[10,20,30,255,255,0,7,255]);
+        let mut mixed=[255,128,1,128, 9,9,9,255, 200,100,50,0, 255,255,255,254];
+        assert!(!super::premultiply(&mut mixed));
+        assert_eq!(mixed,[128,64,1,128, 9,9,9,255, 0,0,0,0, 254,254,254,254]);
+    }
 }
 
 mod input_queue;

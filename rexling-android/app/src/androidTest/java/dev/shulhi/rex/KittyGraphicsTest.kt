@@ -88,4 +88,29 @@ class KittyGraphicsTest {
             val color=alpha.getPixel(x,y);Color.red(color) in 120..135 && Color.blue(color) in 120..135
         }});alpha.recycle()
     }
+    @Test fun seeThroughPixelsFromAnOffHeapPacketMatchTheHeapPath() {
+        // Packets from the engine arrive off-heap, where see-through pixels are premultiplied natively.
+        val rgba=byteArrayOf(0,0,-1,-128, -1,0,0,-1, 10,-56,90,0, -1,-1,-1,64)
+        val direct=java.nio.ByteBuffer.allocateDirect(rgba.size+8);direct.position(8);direct.put(rgba);direct.position(8)
+        val native=decodeTerminalImage(4,1,4,1,direct).bitmap!!;val heap=pixelImage(4,1,4,1,rgba).bitmap!!
+        assertTrue(native.hasAlpha());assertEquals(8,direct.position())
+        for(x in 0 until 4) {
+            val a=native.getPixel(x,0);val b=heap.getPixel(x,0)
+            assertEquals(Color.alpha(b),Color.alpha(a))
+            for(channel in listOf(Color.red(a)-Color.red(b),Color.green(a)-Color.green(b),Color.blue(a)-Color.blue(b))) assertTrue("pixel $x differs by $channel",channel in -2..2)
+        }
+        assertEquals(Color.RED,native.getPixel(1,0));assertEquals(0,native.getPixel(2,0))
+        // The native path premultiplies in the buffer itself: half-clear blue 255 is stored as 128.
+        assertEquals(128,direct.get(10).toInt() and 255)
+        // The app refills one buffer for every update: an opaque picture next, then a see-through one again.
+        direct.position(8);direct.put(ByteArray(16) {if(it%4==1 || it%4==3) -1 else 0});direct.position(8)
+        val opaque=decodeTerminalImage(4,2,4,1,direct).bitmap!!
+        assertFalse(opaque.hasAlpha());assertEquals(Color.GREEN,opaque.getPixel(3,0));assertEquals(0,direct.get(10).toInt())
+        direct.position(8);direct.put(rgba);direct.position(8)
+        val again=decodeTerminalImage(4,3,4,1,direct).bitmap!!
+        assertTrue(again.hasAlpha());for(x in 0 until 4) assertEquals(native.getPixel(x,0),again.getPixel(x,0))
+        // A buffer the decoder may not write to is converted without being touched.
+        val locked=java.nio.ByteBuffer.allocateDirect(4).put(byteArrayOf(0,0,-1,-128)).asReadOnlyBuffer();locked.position(0)
+        assertEquals(native.getPixel(0,0),decodeTerminalImage(6,1,1,1,locked).bitmap!!.getPixel(0,0));assertEquals(-1,locked.get(2).toInt())
+    }
 }

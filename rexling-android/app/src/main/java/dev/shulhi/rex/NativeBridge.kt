@@ -9,8 +9,8 @@ object NativeBridge {
     @JvmStatic external fun readUpdate(handle: Long, after: Long): ByteArray
     /** Copies the next update into a direct buffer: its length, 0 for none, or the negated length when the buffer is too small. */
     @JvmStatic external fun readUpdateInto(handle: Long, after: Long, buffer: java.nio.ByteBuffer): Int
-    /** Whether every RGBA pixel in this stretch of a direct buffer is fully opaque. */
-    @JvmStatic external fun opaquePixels(buffer: java.nio.ByteBuffer, offset: Int, length: Int): Boolean
+    /** Readies RGBA in a direct buffer for a bitmap: 1 all opaque, 0 see-through pixels premultiplied in place, -1 unusable and untouched. */
+    @JvmStatic external fun premultiplyPixels(buffer: java.nio.ByteBuffer, offset: Int, length: Int): Int
     @JvmStatic external fun uploadCreate(request: String): Long
     @JvmStatic external fun uploadPoll(handle: Long): String
     @JvmStatic external fun uploadDestroy(handle: Long)

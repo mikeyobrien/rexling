@@ -9,25 +9,30 @@ import java.nio.ByteBuffer
 
 /** Called by the IO packet decoder; never convert pixels or allocate bitmaps in View.onDraw. */
 internal fun decodeTerminalImage(id: Long,generation: Long,w: Int,h: Int,data: ByteBuffer): TerminalImage {
-    // Native ARGB_8888 memory is RGBA on Android. Opaque pixels are already
-    // premultiplied, so video frames need no swizzle or temporary IntArray.
+    // Native ARGB_8888 memory is premultiplied RGBA on Android, so pixels in that form
+    // need no swizzle or temporary IntArray. Opaque pixels already are.
     val start=data.position();val end=start+w*h*4
-    // A frame of video is millions of pixels: scan an off-heap packet natively, a heap one in place.
-    val opaque=if(data.isDirect) NativeBridge.opaquePixels(data,start,end-start) else {
-        val rgba=data.array();val last=data.arrayOffset()+end
-        var alpha=data.arrayOffset()+start+3
-        while(alpha<last && rgba[alpha]==(-1).toByte()) alpha+=4
-        alpha>=last
-    }
-    if(opaque) {
-        val bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
-        if(bitmap.rowBytes==w*4) {
+    val bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
+    if(bitmap.rowBytes==w*4) {
+        // A frame of video or of a web page is millions of pixels. An off-heap packet is scanned
+        // natively, and premultiplied there if any pixel is see-through; a heap one is scanned in place.
+        // Writing is safe because each packet's pixels are decoded once and the buffer is refilled per update.
+        val ready=if(data.isDirect) {
+            if(data.isReadOnly) -1 else NativeBridge.premultiplyPixels(data,start,end-start)
+        } else if(data.hasArray()) {
+            val rgba=data.array();val last=data.arrayOffset()+end
+            var alpha=data.arrayOffset()+start+3
+            while(alpha<last && rgba[alpha]==(-1).toByte()) alpha+=4
+            if(alpha>=last) 1 else -1
+        } else -1
+        if(ready>=0) {
             val pixels=data.duplicate();pixels.limit(end)
             bitmap.copyPixelsFromBuffer(pixels)
-            bitmap.setHasAlpha(false)
+            bitmap.setHasAlpha(ready==0)
             return TerminalImage(id,generation,w,h,bitmap)
         }
     }
+    bitmap.recycle()
     val pixels=IntArray(w*h)
     for(i in pixels.indices) {
         val p=start+i*4
