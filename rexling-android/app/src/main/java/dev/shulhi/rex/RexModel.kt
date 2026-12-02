@@ -17,6 +17,10 @@ import kotlinx.coroutines.delay
 
 internal val TerminalFontSizes=8f..20f
 internal const val TerminalFontSizeStep=.5f
+internal const val HIDE_KEYBOARD_AFTER_SENDING = "keyboard_hide_after_sending"
+internal const val KEYBOARD_ENTER_SUBMITS = "keyboard_enter_submits"
+internal const val DEFAULT_KEYBOARD_ENTER_SUBMITS = true
+internal const val SEPARATE_SEND_AND_NEWLINE = "keyboard_separate_send_and_newline"
 
 class RexModel @JvmOverloads constructor(application: Application, preferenceName: String="rex") : AndroidViewModel(application) {
     internal var activityVisible by mutableStateOf(false)
@@ -225,9 +229,21 @@ class RexModel @JvmOverloads constructor(application: Application, preferenceNam
         compactHeaderMode=value
         preferences.edit {putString("compact_header_mode",value.name)}
     }
-    internal var enterSubmits by mutableStateOf(preferences.getBoolean("keyboard_enter_submits",true))
+    internal var enterSubmits by mutableStateOf(preferences.getBoolean(KEYBOARD_ENTER_SUBMITS,DEFAULT_KEYBOARD_ENTER_SUBMITS))
         private set
-    internal fun changeEnterSubmits(value: Boolean) {enterSubmits=value;preferences.edit {putBoolean("keyboard_enter_submits",value)}}
+    internal fun changeEnterSubmits(value: Boolean) {enterSubmits=value;preferences.edit {putBoolean(KEYBOARD_ENTER_SUBMITS,value)}}
+    internal var separateSendAndNewline by mutableStateOf(preferences.getBoolean(SEPARATE_SEND_AND_NEWLINE, false))
+        private set
+    internal fun changeSeparateSendAndNewline(value: Boolean) {
+        separateSendAndNewline = value
+        preferences.edit { putBoolean(SEPARATE_SEND_AND_NEWLINE, value) }
+    }
+    internal var hideKeyboardAfterSending by mutableStateOf(preferences.getBoolean(HIDE_KEYBOARD_AFTER_SENDING, false))
+        private set
+    internal fun changeHideKeyboardAfterSending(value: Boolean) {
+        hideKeyboardAfterSending = value
+        preferences.edit { putBoolean(HIDE_KEYBOARD_AFTER_SENDING, value) }
+    }
     internal var shortcutGesture by mutableStateOf(runCatching {ControlShortcutGesture.valueOf(preferences.getString("ctrl_shortcut_gesture","HOLD")!!)}.getOrDefault(ControlShortcutGesture.HOLD))
         private set
     internal fun changeShortcutGesture(value: ControlShortcutGesture) {shortcutGesture=value;preferences.edit {putString("ctrl_shortcut_gesture",value.name)}}

@@ -33,6 +33,9 @@ import androidx.compose.ui.unit.sp
     multiPane: Boolean=false,onMultiPane: (Boolean)->Unit={},showMultiPane: Boolean=true,
     keepScreenAwake: KeepScreenAwake=KeepScreenAwake.SYSTEM,onKeepScreenAwake: (KeepScreenAwake)->Unit={},
     arrowJoystickEnabled: Boolean=true,onArrowJoystick: (Boolean)->Unit={},
+    enterSubmits: Boolean=DEFAULT_KEYBOARD_ENTER_SUBMITS,onEnterSubmits: (Boolean)->Unit={},
+    separateSendAndNewline: Boolean=false,onSeparateSendAndNewline: (Boolean)->Unit={},
+    hideKeyboardAfterSending: Boolean=false,onHideKeyboardAfterSending: (Boolean)->Unit={},
     shortcutGesture: ControlShortcutGesture=ControlShortcutGesture.HOLD,onShortcutGesture: (ControlShortcutGesture)->Unit={},
     toolbarKeys: List<ToolbarKey> = ToolbarLayout.defaults,onToolbar: ()->Unit={},onNeovim: ()->Unit={},
     minimizeFloatingPanes: Boolean=false,onMinimizeFloatingPanes: (Boolean)->Unit={},
@@ -57,6 +60,14 @@ import androidx.compose.ui.unit.sp
             }
             ChoiceGroup {
                 ChoiceRow("Arrows") {Segmented(listOf(true to "Joystick",false to "Keys"),arrowJoystickEnabled,onArrowJoystick)}
+                ChoiceRow("Enter key") {Segmented(listOf(true to "Send",false to "Newline"),enterSubmits,onEnterSubmits)}
+                ChoiceRow("Toolbar Enter") {Segmented(listOf(false to "Enter",true to "Adaptive"),separateSendAndNewline,onSeparateSendAndNewline)}
+                Row(Modifier.fillMaxWidth().heightIn(min=52.dp).toggleable(hideKeyboardAfterSending,role=Role.Switch,onValueChange=onHideKeyboardAfterSending).padding(horizontal=16.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Hide keyboard on send",Modifier.weight(1f),style=SettingsType.row,fontSize=15.sp)
+                    Switch(checked=hideKeyboardAfterSending,onCheckedChange=null)
+                }
+                RowDivider()
                 ChoiceRow("Ctrl menu") {Segmented(listOf(ControlShortcutGesture.HOLD to "Hold",ControlShortcutGesture.DOUBLE_TAP to "Double tap"),shortcutGesture,onShortcutGesture)}
                 // The row previews itself: these are the keys, in order.
                 GoRow("Key row",onToolbar) {

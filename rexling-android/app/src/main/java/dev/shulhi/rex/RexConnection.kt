@@ -148,6 +148,9 @@ internal class RexConnection(application: Application, private val scope: Corout
         }
         view.onCellPixels=::cellPixels
         view.onPointer=::pointer
+        view.onImeSubmit = {
+            if (boundView?.get() === view) sendInput(TerminalInput.key("enter"), submit = true)
+        }
         view.onSemanticCopy={frame,col,row,output->
             val active=state.value
             if(!visible || !foreground || navigationRequest.pending || active.selectedBlock!=block) false
@@ -193,7 +196,24 @@ internal class RexConnection(application: Application, private val scope: Corout
     internal val selectionVersion: Long get()=navigationSerial
     internal fun imageInputTarget(): String = "$navigationSerial:${state.value.connectionEpoch}:${state.value.selectedSession}:${state.value.selectedBlock}"
     fun keyTarget(): String = "$keyEpoch:$navigationSerial:${state.value.selectedSession}:${state.value.selectedBlock}"
-    fun keyForTarget(name: String,target: String) {if(target==keyTarget()) key(name)}
+    fun keyForTarget(name: String,target: String) {
+        if(target==keyTarget()) type(TerminalInput.key(name))
+    }
+    internal fun toolbarEnter(action: ToolbarEnterAction, target: String) {
+        if (target != keyTarget()) return
+        val current = state.value
+        // Recheck the foreground program before sending a key from the rendered toolbar.
+        val expected = ToolbarEnterAction.resolve(
+            !controlModifier && !altModifier && !shiftModifier && preferences.getBoolean(SEPARATE_SEND_AND_NEWLINE, false),
+            preferences.getBoolean(KEYBOARD_ENTER_SUBMITS, DEFAULT_KEYBOARD_ENTER_SUBMITS),
+            current.programs[current.selectedBlock],
+        )
+        if (action != expected) return
+        when (action) {
+            ToolbarEnterAction.NEWLINE -> type("\n")
+            ToolbarEnterAction.ENTER, ToolbarEnterAction.SEND -> sendInput(TerminalInput.key("enter"), submit = true)
+        }
+    }
     internal fun neovimShortcut(item: NeovimShortcut,target: String): Boolean {
         val current=state.value
         val input=NeovimShortcuts.input(current,item,target,keyTarget(),visible && foreground,navigationRequest.pending) ?: return false
@@ -721,15 +741,20 @@ internal class RexConnection(application: Application, private val scope: Corout
         resetModifiers()
         try {view.flushComposingText()} finally {controlModifier=control;altModifier=alt;shiftState=shift}
     }
-    fun type(text: String) {
+    fun type(text: String) = sendInput(text)
+
+    private fun sendInput(text: String, submit: Boolean = false) {
         if (!visible || !state.value.controlled || state.value.creating || navigationRequest.pending || text.isEmpty()) return
         val keystroke=keystrokes.start()
         boundView?.get()?.keyboardPan?.followCursor()
         flushImeComposition()
+        val hideKeyboard = submit && !controlModifier && !altModifier && !shiftModifier &&
+            preferences.getBoolean(HIDE_KEYBOARD_AFTER_SENDING, false)
         val input = TerminalInput.modified(text, controlModifier, altModifier, shiftModifier)
         controlModifier = false; altModifier = false;shiftState=shiftState.consume();keyboardRequest=""
-        if(command("input", "text" to input,"session" to state.value.selectedSession,"block" to state.value.selectedBlock,"navigationId" to state.value.navigationId,"connectionEpoch" to state.value.connectionEpoch))
-            keystrokes.sent(keystroke) else keystrokes.cancel(keystroke)
+        val sent = command("input", "text" to input,"session" to state.value.selectedSession,"block" to state.value.selectedBlock,"navigationId" to state.value.navigationId,"connectionEpoch" to state.value.connectionEpoch)
+        if(sent) keystrokes.sent(keystroke) else keystrokes.cancel(keystroke)
+        if (sent && hideKeyboard) boundView?.get()?.hideKeyboard()
     }
     fun scrollPrompt(direction: Int) {
         val current=state.value
@@ -745,7 +770,6 @@ internal class RexConnection(application: Application, private val scope: Corout
             "navigationId" to current.navigationId,"connectionEpoch" to current.connectionEpoch,
             "lines" to lines,"bottom" to bottom)
     }
-    fun key(name: String) = type(TerminalInput.key(name))
     fun paste(text: String) { if (visible && state.value.controlled && !navigationRequest.pending) {flushImeComposition();command("paste", "text" to text,"session" to state.value.selectedSession,"block" to state.value.selectedBlock,"navigationId" to state.value.navigationId,"connectionEpoch" to state.value.connectionEpoch)} }
     private var cellSize=0 to 0
     private fun cellPixels(width: Int,height: Int) {

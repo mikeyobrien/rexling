@@ -588,12 +588,18 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
                     }
                     // Tabs and Activity live in the header; the key toolbar appears with the keyboard.
                     if(chromeVisible) {
+                        val enterAction = ToolbarEnterAction.resolve(
+                            model.separateSendAndNewline && !client.controlModifier && !client.altModifier && !client.shiftModifier,
+                            model.enterSubmits,
+                            state.programs[state.selectedBlock].takeUnless { state.selectedBlock in state.cachedPrograms },
+                        )
                         // Measured before the weighted terminal in the same Column pass so keyboardCoverage cancels its height pixel-for-pixel.
                         Column(Modifier.fillMaxWidth()
                             .keyboardRevealed(WindowInsets.ime,WindowInsets.navigationBars) {toolbarHeight[0]=it}
                             .clip(RoundedCornerShape(topStart=KeyRowCorner,topEnd=KeyRowCorner)).background(MaterialTheme.colorScheme.surface)) {
                             KeyboardBar(controlled,ready,client.controlModifier,client.altModifier,client.shiftModifier,keyboardVisible,
-                                client::toggleControl,client::toggleAlt,client::toggleShift,client::pressShift,client::releaseShift,{client.keyForTarget(it,keyTarget)},readable=state.connected,onControlShortcut={client.controlShortcut(it,keyTarget)},inputKey=keyTarget,shortcutGesture=model.shortcutGesture,arrowJoystickEnabled=model.arrowJoystickEnabled,onPaste={pasteClipboard()},onPrompt=if(client.hasSemanticPrompts && !changingSession) client::scrollPrompt else null,toolbarKeys=model.toolbarKeys,controlItems=model.controlItems,onCommands=if(commandsAvailable) ::openCommands else null) {
+                                client::toggleControl,client::toggleAlt,client::toggleShift,client::pressShift,client::releaseShift,{client.keyForTarget(it,keyTarget)},readable=state.connected,onControlShortcut={client.controlShortcut(it,keyTarget)},inputKey=keyTarget,shortcutGesture=model.shortcutGesture,arrowJoystickEnabled=model.arrowJoystickEnabled,onPaste={pasteClipboard()},onPrompt=if(client.hasSemanticPrompts && !changingSession) client::scrollPrompt else null,toolbarKeys=model.toolbarKeys,controlItems=model.controlItems,onCommands=if(commandsAvailable) ::openCommands else null,
+                                enterAction=enterAction,onEnter={client.toolbarEnter(it,keyTarget)}) {
                                 if(!controlled) client.takeControl() else if(keyboardVisible) terminalView?.hideKeyboard() else terminalView?.keyboard()
                             }
                         }
@@ -707,7 +713,11 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
         fontSize=fontSize,onFontSize={model.changeFontSize(tabWidth.first,it)},
         multiPane=multiplePanes,onMultiPane={model.changePaneLayout(paneOrientation,it)},showMultiPane=unfoldedFullScreen,
         keepScreenAwake=model.keepScreenAwake,onKeepScreenAwake=model::changeKeepScreenAwake,
-        arrowJoystickEnabled=model.arrowJoystickEnabled,onArrowJoystick=model::changeArrowJoystick,shortcutGesture=model.shortcutGesture,onShortcutGesture=model::changeShortcutGesture,
+        arrowJoystickEnabled=model.arrowJoystickEnabled,onArrowJoystick=model::changeArrowJoystick,
+        enterSubmits=model.enterSubmits,onEnterSubmits=model::changeEnterSubmits,
+        separateSendAndNewline=model.separateSendAndNewline,onSeparateSendAndNewline=model::changeSeparateSendAndNewline,
+        hideKeyboardAfterSending=model.hideKeyboardAfterSending,onHideKeyboardAfterSending=model::changeHideKeyboardAfterSending,
+        shortcutGesture=model.shortcutGesture,onShortcutGesture=model::changeShortcutGesture,
         toolbarKeys=model.toolbarKeys,onToolbar={preferencesOpen=false;toolbarSettings=true},onNeovim={preferencesOpen=false;neovimSettings=true},
         minimizeFloatingPanes=model.minimizeFloatingPanes,onMinimizeFloatingPanes=model::changeMinimizeFloatingPanes,
         onNetwork={preferencesOpen=false;networkSettings=true},onAlerts={preferencesOpen=false;alerts=true},onForwards={preferencesOpen=false;forwards=true},
