@@ -26,8 +26,8 @@ class ProgramIdentityTest {
     }
 
     @Test fun hiddenCursorInputUsesLiveAgentIdentity() {
-        val state=AppState.parse("""{"programs":{"pi-status":["pi","node"],"pi-executable":["/opt/pi-coding-agent/pi"],"claude":["claude-code"],"codex":["codex"],"editor":["nvim"],"shell":["fish"],"helper":["pi-helper"]},"titles":{"shell":"pi"}}""")
-        for(id in listOf("pi-status","pi-executable","claude","codex")) {
+        val state=AppState.parse("""{"programs":{"pi-status":["pi","node"],"pi-executable":["/opt/pi-coding-agent/pi"],"hermes-py":["python3","/opt/bin/hermes"],"hermes":["hermes"],"claude":["claude-code"],"codex":["codex"],"editor":["nvim"],"shell":["fish"],"helper":["pi-helper"]},"titles":{"shell":"pi"}}""")
+        for(id in listOf("pi-status","pi-executable","hermes-py","hermes","claude","codex")) {
             assertTrue(id,state.programs.getValue(id).supportsHiddenCursorInput)
         }
         for(id in listOf("editor","shell","helper")) {

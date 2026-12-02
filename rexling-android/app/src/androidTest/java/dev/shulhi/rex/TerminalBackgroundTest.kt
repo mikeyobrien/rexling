@@ -155,6 +155,84 @@ class TerminalBackgroundTest {
             }
         }
     }
+    @Test fun isolatedBottomRowSoftwareCursorDoesNotBleedIntoBottomPadding() {
+        val instrumentation=InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context=instrumentation.targetContext
+            val grid=TerminalFonts(context).configure(android.graphics.Paint(),10f)
+            val padding=(12*context.resources.displayMetrics.density).roundToInt()
+            val columns=8;val rows=2
+            val width=(columns*grid.cellWidth).toInt()+padding*2
+            val height=(rows*grid.cellHeight).toInt()+padding*2
+            val defaultBg=0xff111622.toInt()
+            val cursorColor=0xffeeddcc.toInt()
+            val statusColor=0xff223344.toInt()
+            // Row 1 mimics Hermes's prompt: isolated 1-cell software cursor at x=2 plus a 3-cell status block at x=4..6.
+            val cells=listOf(
+                TerminalCell(0,1,"v",-1,defaultBg,0,1),
+                TerminalCell(1,1," ",-1,defaultBg,0,1),
+                TerminalCell(2,1," ",defaultBg,cursorColor,0,1),
+                TerminalCell(3,1," ",-1,defaultBg,0,1),
+                TerminalCell(4,1,"s",-1,statusColor,0,1),
+                TerminalCell(5,1,"t",-1,statusColor,0,1),
+                TerminalCell(6,1,"s",-1,statusColor,0,1),
+            )
+            val frame=TerminalScreen(columns,rows,null,null,-1,defaultBg,cells)
+            val view=TerminalView(context).apply {
+                setTerminalPaddingDp(12,12,12)
+                screen=frame
+                layout(0,0,width,height)
+            }
+            val image=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
+            try {
+                view.draw(Canvas(image))
+                val cursorCenterX=padding+(2.5f*grid.cellWidth).toInt()
+                val bottomCellY=padding+(1.5f*grid.cellHeight).toInt()
+                val statusCenterX=padding+(5.5f*grid.cellWidth).toInt()
+                assertEquals(cursorColor,image.getPixel(cursorCenterX,bottomCellY))
+                assertEquals(defaultBg,image.getPixel(cursorCenterX,height-2))
+                assertEquals(statusColor,image.getPixel(statusCenterX,height-2))
+            } finally {
+                image.recycle()
+            }
+        }
+    }
+    @Test fun blankCellsDrawUnderlinesAndHiddenCursorAgentsRenderComposingText() {
+        val instrumentation=InstrumentationRegistry.getInstrumentation()
+        instrumentation.runOnMainSync {
+            val context=instrumentation.targetContext
+            val grid=TerminalFonts(context).configure(android.graphics.Paint(),10f)
+            val width=(8*grid.cellWidth).toInt().coerceAtLeast(32)
+            val height=(2*grid.cellHeight).toInt().coerceAtLeast(32)
+            val bg=0xff10141b.toInt()
+            val red=0xffff3322.toInt()
+            // Row 0: empty space cell with curly red underline + strikethrough; Row 1: hidden-cursor agent composing preview.
+            val cells=listOf(
+                TerminalCell(0,0,"",-1,bg,64 or 32,1,underlineStyle=3,underlineColor=red),
+                TerminalCell(1,0,"",-1,bg,64 or 32,1,underlineStyle=3,underlineColor=red),
+            )
+            val view=TerminalView(context).apply {
+                allowHiddenCursorInput=true
+                controlled=true
+                screen=TerminalScreen(8,2,null,null,-1,bg,cells,cursorAnchorX=7,cursorAnchorY=1)
+                layout(0,0,width,height)
+            }
+            // Populate private composing field via InputConnection isn't required if we commit via setComposingText.
+            val ic=view.onCreateInputConnection(android.view.inputmethod.EditorInfo())!!
+            ic.setComposingText("hi",1)
+            val image=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
+            try {
+                view.draw(Canvas(image))
+                val row0Pixels=IntArray(width*grid.cellHeight.toInt())
+                image.getPixels(row0Pixels,0,width,0,0,width,grid.cellHeight.toInt())
+                assertTrue("Blank space cell must still draw styled red underline",row0Pixels.any {it==red})
+                assertTrue("Row 1 hidden-cursor composing block must render accent pixels",
+                    (grid.cellHeight.toInt() until height).any {y->(0 until width).any {x->image.getPixel(x,y)==TerminalPalette.Dark.accent}})
+            } finally {
+                image.recycle()
+            }
+        }
+    }
     @Test fun wideCharacterSpacersDoNotEraseTheLeadingCellsBackground() {
         val instrumentation=InstrumentationRegistry.getInstrumentation()
         val expected=0xff394457.toInt()

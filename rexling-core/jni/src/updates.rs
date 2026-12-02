@@ -45,18 +45,76 @@ pub struct WireBase {
     frame: Option<Arc<Frame>>,
     pane_frames: VecDeque<(String, Arc<Frame>)>,
 }
-fn u16le(out: &mut Vec<u8>, v: u16) {
-    out.extend(v.to_le_bytes());
+enum Sink<'a> {
+    Vec(&'a mut Vec<u8>),
+    Direct {
+        dst: &'a mut [u8],
+        len: usize,
+        overflow: Vec<u8>,
+    },
 }
-fn u32le(out: &mut Vec<u8>, v: u32) {
-    out.extend(v.to_le_bytes());
+impl Sink<'_> {
+    fn push(&mut self, byte: u8) {
+        match self {
+            Self::Vec(out) => out.push(byte),
+            Self::Direct { dst, len, overflow } => {
+                if overflow.is_empty() && *len < dst.len() {
+                    dst[*len] = byte;
+                    *len += 1;
+                } else {
+                    if overflow.is_empty() {
+                        overflow.reserve(*len + 1);
+                        overflow.extend_from_slice(&dst[..*len]);
+                    }
+                    overflow.push(byte);
+                }
+            }
+        }
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Vec(out) => out.extend_from_slice(bytes),
+            Self::Direct { dst, len, overflow } => {
+                if overflow.is_empty() && dst.len().saturating_sub(*len) >= bytes.len() {
+                    dst[*len..*len + bytes.len()].copy_from_slice(bytes);
+                    *len += bytes.len();
+                } else {
+                    if overflow.is_empty() {
+                        overflow.reserve(*len + bytes.len());
+                        overflow.extend_from_slice(&dst[..*len]);
+                    }
+                    overflow.extend_from_slice(bytes);
+                }
+            }
+        }
+    }
+    fn reserve(&mut self, additional: usize) {
+        if let Self::Vec(out) = self {
+            out.reserve(additional);
+        } else if let Self::Direct { overflow, .. } = self
+            && !overflow.is_empty()
+        {
+            overflow.reserve(additional);
+        }
+    }
 }
-fn u64le(out: &mut Vec<u8>, v: u64) {
-    out.extend(v.to_le_bytes());
+pub enum DirectEncode {
+    Empty,
+    Written(usize),
+    Overflow(Vec<u8>),
 }
-fn text(out: &mut Vec<u8>, v: &str) {
+fn u16le(out: &mut Sink<'_>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn u32le(out: &mut Sink<'_>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn u64le(out: &mut Sink<'_>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn text(out: &mut Sink<'_>, v: &str) {
     u32le(out, v.len() as u32);
-    out.extend(v.as_bytes());
+    out.extend_from_slice(v.as_bytes());
 }
 fn rgb(v: [u8; 3]) -> u32 {
     0xff000000 | ((v[0] as u32) << 16) | ((v[1] as u32) << 8) | v[2] as u32
@@ -76,6 +134,7 @@ fn same_row(a: &[Cell], b: &[Cell]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| {
         a.x == b.x && a.width == b.width && a.attributes == b.attributes && a.foreground == b.foreground
             && a.background == b.background && a.text == b.text && a.hyperlink == b.hyperlink
+            && a.underline_style == b.underline_style && a.underline_color == b.underline_color
     })
 }
 /// Scroll distance between two frames: how far the viewport's top moved in
@@ -92,7 +151,7 @@ fn checked_shift(old: &[&[Cell]], next: &[&[Cell]], shift: i64) -> i16 {
     let same = overlap.iter().filter(|y| same_row(old[(**y + shift) as usize], next[**y as usize])).count();
     if same * 2 >= overlap.len() {shift as i16} else {0}
 }
-fn encode_row(out: &mut Vec<u8>, row: &[Cell]) {
+fn encode_row(out: &mut Sink<'_>, row: &[Cell]) {
     u16le(out, row.len() as u16);
     for cell in row {
             u16le(out, cell.x);
@@ -125,16 +184,40 @@ fn encode_row(out: &mut Vec<u8>, row: &[Cell]) {
             u16le(out, end);
             text(out, uri);
         }
+        // RXT9: sparse ranges for styled (>=2) or explicitly colored underlines; plain single underlines use attribute bit 6.
+        let mut underlines: Vec<(u16, u16, u8, u32)> = Vec::new();
+        for cell in row {
+            if cell.width == 0 {
+                continue;
+            }
+            if cell.underline_style >= 2 || (cell.underline_style == 1 && cell.underline_color != 0) {
+                let end = cell.x + u16::from(cell.width);
+                if let Some(last) = underlines.last_mut().filter(|last| {
+                    last.1 == cell.x && last.2 == cell.underline_style && last.3 == cell.underline_color
+                }) {
+                    last.1 = end;
+                } else {
+                    underlines.push((cell.x, end, cell.underline_style, cell.underline_color));
+                }
+            }
+        }
+        u16le(out, underlines.len() as u16);
+        for (start, end, style, color) in underlines {
+            u16le(out, start);
+            u16le(out, end);
+            out.push(style);
+            u32le(out, color);
+        }
 }
-fn encode_frame(out: &mut Vec<u8>, frame: &Frame, previous: Option<&Frame>) {
+fn encode_frame(out: &mut Sink<'_>, frame: &Frame, previous: Option<&Frame>) {
     out.push(if previous.is_some() { 2 } else { 3 });
     u16le(out, frame.columns);
     u16le(out, frame.rows);
     let (x, y) = frame
         .cursor
         .map_or((-1, -1), |(x, y)| (i32::from(x), i32::from(y)));
-    out.extend(x.to_le_bytes());
-    out.extend(y.to_le_bytes());
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
     u32le(out, rgb(frame.foreground));
     u32le(out, rgb(frame.background));
     for v in [
@@ -151,7 +234,7 @@ fn encode_frame(out: &mut Vec<u8>, frame: &Frame, previous: Option<&Frame>) {
     // RXT5 shift: content moved by `shift` rows (positive: up). The decoder
     // moves its rows first, so only rows that are really new are sent.
     let shift = old.as_ref().zip(previous).map_or(0, |(old, previous)| row_shift(old, &next, previous, frame));
-    out.extend(shift.to_le_bytes());
+    out.extend_from_slice(&shift.to_le_bytes());
     let base = |y: usize| -> Option<&[Cell]> {
         let old = old.as_ref()?;
         let from = y as i64 + i64::from(shift);
@@ -189,13 +272,14 @@ fn encode_frame(out: &mut Vec<u8>, frame: &Frame, previous: Option<&Frame>) {
         })
         .collect();
     // Streamed video replaces megabytes of pixels per frame; grow once instead of doubling repeatedly.
-    out.reserve(changed.iter().map(|image| image.rgba.len() + 24).sum::<usize>() + frame.images.len() * 57 + 4);
+    out.reserve(changed.iter().map(|image| image.rgba.len() + 25).sum::<usize>() + frame.images.len() * 57 + 4);
     u16le(out, changed.len() as u16);
     for image in changed {
         u32le(out, image.id);
         u64le(out, image.generation);
         u32le(out, image.width);
         u32le(out, image.height);
+        out.push(u8::from(image.opaque));
         u32le(out, image.rgba.len() as u32);
         out.extend_from_slice(&image.rgba);
     }
@@ -205,7 +289,7 @@ fn encode_frame(out: &mut Vec<u8>, frame: &Frame, previous: Option<&Frame>) {
         u64le(out, p.image.generation);
         out.push(p.layer as u8);
         for v in [p.z, p.col, p.row] {
-            out.extend(v.to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
         }
         for v in [p.ox, p.oy, p.width, p.height, p.sx, p.sy, p.sw, p.sh] {
             u32le(out, v);
@@ -213,22 +297,19 @@ fn encode_frame(out: &mut Vec<u8>, frame: &Frame, previous: Option<&Frame>) {
     }
     // RXT7: input/IME anchoring is independent of whether the cursor is drawn.
     let (x,y)=frame.cursor_position.map_or((-1,-1),|(x,y)|(i32::from(x),i32::from(y)));
-    out.extend(x.to_le_bytes());out.extend(y.to_le_bytes());
+    out.extend_from_slice(&x.to_le_bytes());out.extend_from_slice(&y.to_le_bytes());
 }
 pub fn encode(state: &mut Shared, after: u64) -> Vec<u8> {
     encode_reusing(state, after, Vec::new())
 }
-/// Encode into a buffer the caller keeps between updates. Streamed video carries megabytes of
-/// pixels per update, and a fresh buffer each time is mostly page faults.
-pub fn encode_reusing(state: &mut Shared, after: u64, mut out: Vec<u8>) -> Vec<u8> {
-    out.clear();
+fn encode_into_sink(state: &mut Shared, after: u64, out: &mut Sink<'_>) {
     if after >= state.revision {
-        return out;
+        return;
     }
     let base = &state.wire;
     let reset = after != base.revision || base.key != state.key;
-    out.extend_from_slice(b"RXT8");
-    u64le(&mut out, state.revision);
+    out.extend_from_slice(b"RXT9");
+    u64le(out, state.revision);
     let previews: Vec<_> = std::mem::take(&mut state.pending_previews)
         .into_iter()
         .take(32)
@@ -240,9 +321,9 @@ pub fn encode_reusing(state: &mut Shared, after: u64, mut out: Vec<u8>) -> Vec<u
         if activity_changed {
             metadata["activity"] = state.activity.as_ref().clone();
         }
-        text(&mut out, &metadata.to_string());
+        text(out, &metadata.to_string());
     } else {
-        text(&mut out, "");
+        text(out, "");
     }
     match &state.frame {
         None => out.push(1),
@@ -260,10 +341,10 @@ pub fn encode_reusing(state: &mut Shared, after: u64, mut out: Vec<u8>) -> Vec<u
                 .frame
                 .as_ref()
                 .filter(|old| !reset && old.columns == frame.columns && old.rows == frame.rows);
-            encode_frame(&mut out, frame, previous.map(Arc::as_ref));
+            encode_frame(out, frame, previous.map(Arc::as_ref));
         }
     }
-    u16le(&mut out, previews.len() as u16);
+    u16le(out, previews.len() as u16);
     // Retain the last transmitted frame for each pane. JNI can coalesce any number of
     // native updates, so deltas must use the receiver's frame, not the last rendered one.
     let mut pane_frames = if after == base.revision {
@@ -272,11 +353,11 @@ pub fn encode_reusing(state: &mut Shared, after: u64, mut out: Vec<u8>) -> Vec<u
         VecDeque::new()
     };
     for (id, frame) in previews {
-        text(&mut out, &id);
+        text(out, &id);
         let previous = pane_frames.iter().position(|(key, _)| *key == id)
             .and_then(|index| pane_frames.remove(index)).map(|(_, frame)| frame);
         let previous = previous.as_deref().filter(|old| old.columns == frame.columns && old.rows == frame.rows);
-        encode_frame(&mut out, &frame, previous);
+        encode_frame(out, &frame, previous);
         pane_frames.push_back((id, frame));
         if pane_frames.len() > 16 {
             pane_frames.pop_front();
@@ -290,6 +371,30 @@ pub fn encode_reusing(state: &mut Shared, after: u64, mut out: Vec<u8>) -> Vec<u
         frame: state.frame.clone(),
         pane_frames,
     };
+}
+/// Encode into a caller-owned slice without allocating unless it overflows.
+pub fn encode_into_slice(state: &mut Shared, after: u64, dst: &mut [u8]) -> DirectEncode {
+    if after >= state.revision {
+        return DirectEncode::Empty;
+    }
+    let mut sink = Sink::Direct {
+        dst,
+        len: 0,
+        overflow: Vec::new(),
+    };
+    encode_into_sink(state, after, &mut sink);
+    match sink {
+        Sink::Direct { len, overflow, .. } if overflow.is_empty() => DirectEncode::Written(len),
+        Sink::Direct { overflow, .. } => DirectEncode::Overflow(overflow),
+        Sink::Vec(_) => unreachable!(),
+    }
+}
+/// Encode into a buffer the caller keeps between updates. Streamed video carries megabytes of
+/// pixels per update, and a fresh buffer each time is mostly page faults.
+pub fn encode_reusing(state: &mut Shared, after: u64, mut out: Vec<u8>) -> Vec<u8> {
+    out.clear();
+    let mut sink = Sink::Vec(&mut out);
+    encode_into_sink(state, after, &mut sink);
     out
 }
 #[cfg(test)]
@@ -335,6 +440,8 @@ mod wire_tests {
                         attributes: 0,
                         width: 1,
                         hyperlink: None,
+                        underline_style: 0,
+                        underline_color: 0,
                     })
                 })
                 .collect(),
@@ -353,14 +460,14 @@ mod wire_tests {
     #[test]
     fn cursor_only_changes_encode_without_repeating_rows() {
         let old=frame();let mut next=frame();next.cursor_style=0;next.cursor_blinking=true;
-        let mut bytes=Vec::new();encode_frame(&mut bytes,&next,Some(&old));
+        let mut bytes=Vec::new();encode_frame(&mut Sink::Vec(&mut bytes),&next,Some(&old));
         // Geometry 4, cursor 8, colors 8, scroll 24, input 1, cursor flags 1.
         assert_eq!(bytes[46],4);
         assert_eq!(u16::from_le_bytes(bytes[49..51].try_into().unwrap()),0);
     }
     #[test] fn hidden_cursor_position_is_carried_without_drawing_a_cursor_or_resending_rows() {
         let old=frame();let mut next=frame();next.cursor=None;next.cursor_position=Some((4,6));
-        let mut bytes=Vec::new();encode_frame(&mut bytes,&next,Some(&old));
+        let mut bytes=Vec::new();encode_frame(&mut Sink::Vec(&mut bytes),&next,Some(&old));
         assert_eq!(i32::from_le_bytes(bytes[5..9].try_into().unwrap()),-1);
         assert_eq!(u16::from_le_bytes(bytes[49..51].try_into().unwrap()),0);
         assert_eq!(&bytes[bytes.len()-8..],&[4,0,0,0,6,0,0,0]);
@@ -432,7 +539,7 @@ mod wire_tests {
         let flag = 19 + 4 + "right".len();
         assert_eq!(delta[flag], 2);
         let mut old_frame = Vec::new();
-        encode_frame(&mut old_frame, &changed, None);
+        encode_frame(&mut Sink::Vec(&mut old_frame), &changed, None);
         assert!(delta.len() < old_frame.len() / 20);
 
         state.revision = 4;
@@ -446,7 +553,7 @@ mod wire_tests {
         let reset = encode(&mut state, 3);
         let metadata = u32::from_le_bytes(reset[12..16].try_into().unwrap()) as usize;
         let mut main_full = Vec::new();
-        encode_frame(&mut main_full, &original, None);
+        encode_frame(&mut Sink::Vec(&mut main_full), &original, None);
         assert_eq!(reset[16 + metadata + main_full.len() + 2 + 4 + "right".len()], 3);
         println!("one-row mirror update: {} bytes (full frame), {} bytes (JNI packet)", old_frame.len(), delta.len());
     }
@@ -475,7 +582,7 @@ mod wire_tests {
             activity: Arc::default(),
         };
         let full = encode(&mut state, 0);
-        assert_eq!(&full[..4], b"RXT8");
+        assert_eq!(&full[..4], b"RXT9");
         assert_eq!(
             full.windows(b"https://example.com/one".len())
                 .filter(|w| *w == b"https://example.com/one")
@@ -546,11 +653,11 @@ mod wire_tests {
     fn ordinary_typing_reuses_unchanged_overscan_without_resending_history() {
         let mut old=frame();old.above=vec![old.cells[..100].to_vec()];old.below=vec![old.cells[..100].to_vec()];
         let mut next=frame();next.above=old.above.clone();next.below=old.below.clone();next.cursor=Some((1,0));
-        let mut delta=Vec::new();encode_frame(&mut delta,&next,Some(&old));
+        let mut delta=Vec::new();encode_frame(&mut Sink::Vec(&mut delta),&next,Some(&old));
         // Fixed frame header through changed-row count is 51 bytes. No cell
         // changed here, so the two overscan retain markers immediately follow it.
         assert_eq!(&delta[51..53],&[255,255]);
-        let mut full=Vec::new();encode_frame(&mut full,&next,None);
+        let mut full=Vec::new();encode_frame(&mut Sink::Vec(&mut full),&next,None);
         assert!(delta.len()*10<full.len());
     }
     #[test]
@@ -631,5 +738,90 @@ mod graphics_tests {
                 .unwrap();
             }
         }
+    }
+    #[test]
+    fn rxt9_writes_image_opaque_flag_and_direct_slice_matches_vec_encoding() {
+        use rex_core::graphics::{Image, Placement};
+        let make_state = |rev: u64, opaque: bool| Shared {
+            revision: rev,
+            json: r#"{"phase":"connected"}"#.into(),
+            activity: Arc::default(),
+            pending_previews: BTreeMap::new(),
+            frame: Some(Arc::new(Frame {
+                columns: 2,
+                rows: 1,
+                cursor: None,
+                cursor_position: None,
+                cursor_style: 1,
+                cursor_blinking: false,
+                foreground: [255; 3],
+                background: [0; 3],
+                cells: vec![Cell {
+                    x: 0, y: 0, text: "a".into(), foreground: [255; 3], background: [0; 3],
+                    attributes: 0, width: 1, hyperlink: None, underline_style: 0, underline_color: 0,
+                }],
+                scroll_total: 1, scroll_offset: 0, scroll_visible: 1, input_flags: 0,
+                next_image_delay_ms: None, image_cell_width: 8, image_cell_height: 16,
+                images: vec![Placement {
+                    image: Arc::new(Image {
+                        id: 7, generation: rev, width: 1, height: 1, opaque,
+                        rgba: vec![1, 2, 3, if opaque { 255 } else { 128 }].into(),
+                    }),
+                    layer: 0, z: 0, col: 0, row: 0, ox: 0, oy: 0, width: 8, height: 16,
+                    sx: 0, sy: 0, sw: 1, sh: 1,
+                }],
+                above: Vec::new(), below: Vec::new(),
+            })),
+            key: "direct".into(),
+            wire: WireBase::default(),
+        };
+        let mut expected_state = make_state(1, true);
+        let expected = encode(&mut expected_state, 0);
+        let mut direct_state = make_state(1, true);
+        let mut buf = vec![0u8; expected.len() + 64];
+        match encode_into_slice(&mut direct_state, 0, &mut buf) {
+            DirectEncode::Written(len) => assert_eq!(&buf[..len], expected.as_slice()),
+            other => panic!("expected Written, got {}", match other { DirectEncode::Empty => "Empty", DirectEncode::Overflow(_) => "Overflow", _ => "" }),
+        }
+        assert!(matches!(encode_into_slice(&mut direct_state, 1, &mut buf), DirectEncode::Empty));
+
+        let mut small_state = make_state(1, false);
+        let mut tiny = vec![0u8; 32];
+        let overflow = match encode_into_slice(&mut small_state, 0, &mut tiny) {
+            DirectEncode::Overflow(bytes) => bytes,
+            _ => panic!("expected Overflow"),
+        };
+        let mut expected_translucent = make_state(1, false);
+        assert_eq!(overflow, encode(&mut expected_translucent, 0));
+        // Asset payload ends with [flags(1), len(4)=4, rgba(4)], followed by placement count(2)+57+anchor(8)+previews(2).
+        let tail = 2 + 57 + 8 + 2;
+        assert_eq!(expected[expected.len() - tail - 9], 1);
+        assert_eq!(overflow[overflow.len() - tail - 9], 0);
+    }
+    #[test]
+    fn styled_underline_changes_invalidate_rows_and_encode_sparsely() {
+        let make_frame = |first_style: u8| Frame {
+            columns: 4, rows: 1, cursor: None, cursor_position: None, cursor_style: 1, cursor_blinking: false,
+            foreground: [255; 3], background: [0; 3],
+            cells: vec![
+                Cell { x: 0, y: 0, text: "a".into(), foreground: [255; 3], background: [0; 3], attributes: 64, width: 1, hyperlink: None, underline_style: first_style, underline_color: 0 },
+                Cell { x: 1, y: 0, text: "b".into(), foreground: [255; 3], background: [0; 3], attributes: 64, width: 1, hyperlink: None, underline_style: 3, underline_color: 0xffff4422 },
+                Cell { x: 2, y: 0, text: "c".into(), foreground: [255; 3], background: [0; 3], attributes: 64, width: 1, hyperlink: None, underline_style: 3, underline_color: 0xffff4422 },
+            ],
+            scroll_total: 1, scroll_offset: 0, scroll_visible: 1, input_flags: 0, next_image_delay_ms: None,
+            image_cell_width: 8, image_cell_height: 16, images: Vec::new(), above: Vec::new(), below: Vec::new(),
+        };
+        let mut state = Shared {
+            revision: 1, json: "{}".into(), activity: Arc::default(), pending_previews: BTreeMap::new(),
+            frame: Some(Arc::new(make_frame(1))), key: "u".into(), wire: WireBase::default(),
+        };
+        let full = encode(&mut state, 0);
+        // Only the coalesced [1,3) curly orange range appears in the sparse table (1 range of 9 bytes).
+        assert!(full.windows(9).any(|w| w == [1, 0, 3, 0, 3, 0x22, 0x44, 0xff, 0xff]));
+        // Changing underline style only on cell 0 produces a delta rather than 0 changed rows.
+        state.frame = Some(Arc::new(make_frame(2)));
+        state.revision = 2;
+        let delta = encode(&mut state, 1);
+        assert!(delta.windows(9).any(|w| w == [0, 0, 1, 0, 2, 0, 0, 0, 0]));
     }
 }

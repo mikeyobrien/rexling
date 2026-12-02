@@ -139,7 +139,13 @@ internal class RexConnection(application: Application, private val scope: Corout
         val current=state.value
         val live=current.selectedBlock.ifBlank {if(current.phase=="preview") "preview" else ""}
         if(block!=live) return false
-        view.onFrameDrawn={token->KeystrokeLatency.revisionOf(token)?.let(keystrokes::drawn)}
+        view.onFrameDrawn={token->
+            val rev=KeystrokeLatency.revisionOf(token)
+            if(rev!=null) {
+                keystrokes.drawn(rev)
+                bitmapPool.onFrameDrawn(rev)
+            }
+        }
         view.onCellPixels=::cellPixels
         view.onPointer=::pointer
         view.onSemanticCopy={frame,col,row,output->
@@ -219,11 +225,42 @@ internal class RexConnection(application: Application, private val scope: Corout
     private var handle = 0L
     private var resizeJob: Job? = null
     private var lastSize = 0 to 0
+    private var sentResizeTarget: Triple<String, Long, Pair<Int, Int>>? = null
     @Volatile private var foreground = true
     @Volatile private var closed = false
     @Volatile var visible = true
         set(value) {if(field!=value){field=value;if(!value) {pendingTabOrder=null;pendingPaneOrder=null;cancelDisplay();resetModifiers();cancelKeyRepeats();resizeJob?.cancel()} else {activation.navigate();queueDisplay(state.value)};command("visibility","visible" to value);if(value) sendMirror()}}
+    private data class PendingScreen(val revision: Long,val screen: TerminalScreen,val readNs: Long,val decodeNs: Long)
+    private val bitmapPool=createAndroidBitmapPool()
+    private val pendingScreen=java.util.concurrent.atomic.AtomicReference<PendingScreen?>(null)
+    private val screenDrainScheduled=java.util.concurrent.atomic.AtomicBoolean(false)
+    private var appliedRevision=0L
     private var pollJob: Job? = null
+
+    private fun applyScreenOnly(item: PendingScreen) {
+        if(closed || item.revision<=appliedRevision) return
+        val applyStart=System.nanoTime()
+        appliedRevision=item.revision
+        val old=state.value
+        val hadScreen=old.screen!=null
+        val updated=old.copy(revision=item.revision,screen=item.screen)
+        mutableState.value=updated
+        queueDisplay(updated)
+        hasSemanticPrompts=item.screen.hasSemanticPrompt
+        hasScreen=true
+        screenDimensions=item.screen.columns to item.screen.rows
+        if(!hadScreen) claimActivePane()
+        if(item.screen.images.isNotEmpty()) MediaMetrics.stages(item.readNs,item.decodeNs,System.nanoTime()-applyStart)
+    }
+
+    private fun drainPendingScreen() {
+        while(true) {
+            val next=pendingScreen.getAndSet(null)
+            if(next!=null) applyScreenOnly(next)
+            screenDrainScheduled.set(false)
+            if(pendingScreen.get()==null || !screenDrainScheduled.compareAndSet(false,true)) break
+        }
+    }
 
     init {
         try {
@@ -231,7 +268,7 @@ internal class RexConnection(application: Application, private val scope: Corout
             check(handle != 0L) { "Could not start native terminal" }
             command("activity_seen","items" to seen)
             pollJob = scope.launch(Dispatchers.IO) {
-                val decoder=TerminalUpdates()
+                val decoder=TerminalUpdates(bitmapPool)
                 var lastScreen: TerminalScreen?=null
                 var transfer=java.nio.ByteBuffer.allocateDirect(1 shl 20)
                 while (!closed) {
@@ -253,13 +290,26 @@ internal class RexConnection(application: Application, private val scope: Corout
                             val decodeAt=System.nanoTime()
                             val decoded=try {decoder.decodeUpdate(packet)} finally {android.os.Trace.endSection()}
                             val applyAt=System.nanoTime()
-                            if(decoded is TerminalUpdate.Full) {
-                                val next=decoded.state
-                                // Only visible change can be an echo. Some updates carry a new but identical
-                                // screen (queueDisplay skips those too), so compare content, and only while a
-                                // keystroke is waiting for its echo.
-                                if(keystrokes.awaitingEcho() && next.screen!=lastScreen) keystrokes.decoded(next.revision)
-                                lastScreen=next.screen
+                            when(decoded) {
+                                is TerminalUpdate.ScreenOnly -> {
+                                    // Only visible change can be an echo. Some updates carry a new but identical
+                                    // screen (queueDisplay skips those too), so compare content, and only while a
+                                    // keystroke is waiting for its echo.
+                                    if(keystrokes.awaitingEcho() && decoded.screen!=lastScreen) keystrokes.decoded(decoded.revision)
+                                    lastScreen=decoded.screen
+                                    android.os.Trace.beginSection("Rexlink.ready.$handle.${decoder.revision}");android.os.Trace.endSection()
+                                    pendingScreen.set(PendingScreen(decoded.revision,decoded.screen,decodeAt-readAt,applyAt-decodeAt))
+                                    if(screenDrainScheduled.compareAndSet(false,true)) {
+                                        scope.launch(Dispatchers.Main.immediate) { drainPendingScreen() }
+                                    }
+                                    continue
+                                }
+                                is TerminalUpdate.Full -> {
+                                    val next=decoded.state
+                                    if(keystrokes.awaitingEcho() && next.screen!=lastScreen) keystrokes.decoded(next.revision)
+                                    lastScreen=next.screen
+                                }
+                                is TerminalUpdate.PaneFrames -> {}
                             }
                             android.os.Trace.beginSection("Rexlink.ready.$handle.${decoder.revision}");android.os.Trace.endSection()
                             withContext(Dispatchers.Main.immediate) {
@@ -269,7 +319,12 @@ internal class RexConnection(application: Application, private val scope: Corout
                                         try {paneFrames=updatePaneFrames(paneFrames,decoded.frames)} finally {android.os.Trace.endSection()}
                                         return@withContext
                                     }
-                                    is TerminalUpdate.Full -> decoded.state
+                                    is TerminalUpdate.Full -> {
+                                        pendingScreen.set(null)
+                                        appliedRevision=maxOf(appliedRevision,decoded.state.revision)
+                                        decoded.state
+                                    }
+                                    is TerminalUpdate.ScreenOnly -> return@withContext
                                 }
                                 navigationRequest = navigationRequest.acknowledge(next)
                                 pendingTabOrder=pendingTabOrder?.keepFor(next)
@@ -279,6 +334,7 @@ internal class RexConnection(application: Application, private val scope: Corout
                                 if(old.selectedSession!=next.selectedSession) presentation.flush()
                                 if(old.connectionEpoch!=next.connectionEpoch) {
                                     keystrokes.reset();activation.resume();cancelKeyRepeats();resetModifiers()
+                                    sentResizeTarget=null
                                     navigationRequest=NavigationRequest();restoreWorkspace=true
                                 }
                                 val endedSession=next.staleSession.takeIf {it.isNotBlank() && it!=old.staleSession}
@@ -404,7 +460,7 @@ internal class RexConnection(application: Application, private val scope: Corout
     fun connect(server: String) {
         restoreWorkspace=true
         pendingTabOrder=null;pendingPaneOrder=null
-        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();activation.navigate()
+        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();sentResizeTarget=null;activation.navigate()
         resetModifiers()
         val value = server.trim()
         navigationRequest = NavigationRequest()
@@ -414,7 +470,7 @@ internal class RexConnection(application: Application, private val scope: Corout
         preferences.edit { putString("endpoint", value) }
         command("connect", "server" to value)
     }
-    fun disconnect() { pendingTabOrder=null;pendingPaneOrder=null;cancelDisplay();cancelKeyRepeats();resetModifiers(); navigationRequest = NavigationRequest(); command("disconnect") }
+    fun disconnect() { pendingTabOrder=null;pendingPaneOrder=null;cancelDisplay();cancelKeyRepeats();sentResizeTarget=null;resetModifiers(); navigationRequest = NavigationRequest(); command("disconnect") }
     fun preview() = command("preview")
     fun selectSession(id: String) {
         presentation.flush()
@@ -429,7 +485,7 @@ internal class RexConnection(application: Application, private val scope: Corout
             lastSessionId=old
             preferences.edit { putString("last_session:${state.value.endpoint}",old) }
         }
-        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();activation.navigate()
+        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();sentResizeTarget=null;activation.navigate()
         navigationRequest = NavigationRequest(session = id, id = ++navigationSerial)
         controlModifier = false; altModifier = false;shiftState=ShiftKeyState();keyboardRequest=""
         command("session", "id" to id, "navigationId" to navigationRequest.id)
@@ -440,7 +496,7 @@ internal class RexConnection(application: Application, private val scope: Corout
         if (navigationRequest.session != null && navigationRequest.session != current.selectedSession) return
         if (id == navigationRequest.block || (id == current.selectedBlock && !navigationRequest.pending)) return
         if (current.windows.none { window -> window.blocks.any { it.id == id } }) return
-        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();activation.navigate()
+        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();sentResizeTarget=null;activation.navigate()
         navigationRequest = NavigationRequest(block = id, id = ++navigationSerial)
         controlModifier = false; altModifier = false;shiftState=ShiftKeyState();keyboardRequest=""
         restoreWorkspace=false
@@ -456,7 +512,7 @@ internal class RexConnection(application: Application, private val scope: Corout
         if(current.selectedSession.isNotBlank() && current.selectedSession!=session) {
             lastSessionId=current.selectedSession;preferences.edit {putString("last_session:${current.endpoint}",lastSessionId)}
         }
-        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();activation.navigate();resetModifiers();keyboardRequest=""
+        cancelDisplay();cancelKeyRepeats();resizeJob?.cancel();sentResizeTarget=null;activation.navigate();resetModifiers();keyboardRequest=""
         restoreWorkspace=false;workspace.request(session,block)
         navigationRequest=NavigationRequest(session=session,block=block,id=++navigationSerial)
         command("session","id" to session,"block" to block,"navigationId" to navigationRequest.id,"restoreMinimized" to true)
@@ -583,8 +639,13 @@ internal class RexConnection(application: Application, private val scope: Corout
         val current=state.value
         if(!restoreWorkspace && activation.shouldTake(current,navigationRequest,visible && foreground,lastSize)) sendTake(current)
     }
-    private fun sendTake(current: AppState) = command("take","session" to current.selectedSession,"block" to current.selectedBlock,
-        "navigationId" to current.navigationId,"columns" to lastSize.first,"rows" to lastSize.second)
+    private fun sendTake(current: AppState): Boolean {
+        if (lastSize.first > 0 && lastSize.second > 0) {
+            sentResizeTarget = Triple(current.selectedBlock, current.navigationId, lastSize)
+        }
+        return command("take","session" to current.selectedSession,"block" to current.selectedBlock,
+            "navigationId" to current.navigationId,"columns" to lastSize.first,"rows" to lastSize.second)
+    }
     fun takeControl(showKeyboard: Boolean=true) {
         val current=state.value
         if(visible && current.connected && !current.creating && !navigationRequest.pending && current.selectedBlock.isNotBlank()) {
@@ -633,13 +694,13 @@ internal class RexConnection(application: Application, private val scope: Corout
             "navigationId" to current.navigationId,"connectionEpoch" to current.connectionEpoch,
             "lines" to lines,"col" to col,"row" to row,"cw" to cw,"ch" to ch)
     }
-    fun releaseControl() { activation.release();resizeJob?.cancel();cancelKeyRepeats();controlModifier = false; altModifier = false;shiftState=ShiftKeyState();keyboardRequest=""; if(state.value.selectedBlock.isNotBlank()) command("release") }
+    fun releaseControl() { activation.release();resizeJob?.cancel();sentResizeTarget=null;cancelKeyRepeats();controlModifier = false; altModifier = false;shiftState=ShiftKeyState();keyboardRequest=""; if(state.value.selectedBlock.isNotBlank()) command("release") }
     fun pause() {
         presentation.flush()
         pendingTabOrder=null;pendingPaneOrder=null
         cancelDisplay();cancelKeyRepeats()
         navigationRequest = NavigationRequest()
-        foreground = false; resizeJob?.cancel(); controlModifier = false; altModifier = false;shiftState=ShiftKeyState();keyboardRequest=""
+        foreground = false; resizeJob?.cancel(); sentResizeTarget=null; pendingScreen.set(null); bitmapPool.clear(); controlModifier = false; altModifier = false;shiftState=ShiftKeyState();keyboardRequest=""
         setState(state.value.copy(controlled = false, phase = if (state.value.connected) "paused" else state.value.phase))
         command("pause")
     }
@@ -691,25 +752,38 @@ internal class RexConnection(application: Application, private val scope: Corout
         if(width<=0 || height<=0 || cellSize==(width to height)) return
         cellSize=width to height
         command("cell","width" to width,"height" to height)
-        if(lastSize.first>0 && lastSize.second>0) applySize()
+        if(lastSize.first>0 && lastSize.second>0) resize(lastSize.first, lastSize.second, force = true)
     }
-    fun resize(columns: Int, rows: Int) {
+    fun resize(columns: Int, rows: Int) = resize(columns, rows, force = false)
+    internal fun resize(columns: Int, rows: Int, force: Boolean) {
         val size = columns.coerceIn(1, 512) to rows.coerceIn(1, 256)
         lastSize = size
         resizeJob?.cancel()
         claimActivePane()
         val current=state.value
         if (!visible || !foreground || !current.controlled || navigationRequest.pending) return
+        val target = Triple(current.selectedBlock, current.navigationId, size)
+        if (!force &&
+            current.screen?.let { it.columns == size.first && it.rows == size.second } == true &&
+            (sentResizeTarget == null || sentResizeTarget == target)
+        ) {
+            return
+        }
+        sentResizeTarget = target
         resizeJob = scope.launch {
             delay(150)
             command("resize", "session" to current.selectedSession,"block" to current.selectedBlock,"navigationId" to current.navigationId,
                 "columns" to size.first, "rows" to size.second)
         }
     }
-    fun applySize() = resize(lastSize.first.coerceAtLeast(1), lastSize.second.coerceAtLeast(1))
+    fun applySize() {
+        if (lastSize.first > 0 && lastSize.second > 0) resize(lastSize.first, lastSize.second, force = false)
+    }
     fun close() {
         presentation.flush()
         cancelDisplay()
+        pendingScreen.set(null)
+        bitmapPool.clear()
         closed=true;pollJob?.cancel();resizeJob?.cancel()
         if (handle != 0L) NativeBridge.destroy(handle)
         handle = 0

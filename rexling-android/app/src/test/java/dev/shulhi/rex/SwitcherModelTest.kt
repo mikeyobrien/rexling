@@ -115,4 +115,20 @@ class SwitcherModelTest {
         assertEquals(setOf("tab:w1"),rows.closing);assertEquals(setOf("tab:w1"),rows.expanded)
         assertEquals(listOf("tab:w1","pane:a","pane:b","tab:w2","pane:c","tab:w3","pane:d","session:${sessions[0].key}","session:${sessions[1].key}"),RowManager(rows,model()).keys())
     }
+
+    @Test fun otherSessionGroupsSeparateHostsAndKeepCurrentServerFirst() {
+        val linux=ServerProfile.create("studio","https://studio.example","studio")
+        val a1=SessionEntry(SessionTarget(linux,SessionItem("1","one")))
+        val m1=sessions[0]
+        val m2=sessions[1]
+        val grouped=otherSessionGroups(listOf(a1,m1,m2),m1.key)
+        assertEquals(listOf("mac","studio"),grouped.map {it.first.id})
+        assertEquals(listOf(m2.key),grouped[0].second.map {it.key})
+        assertEquals(listOf(a1.key),grouped[1].second.map {it.key})
+
+        // When the current session is the only one on its server, the remaining server still appears under its host.
+        val soleHost=otherSessionGroups(listOf(m1,a1),m1.key)
+        assertEquals(listOf("studio"),soleHost.map {it.first.id})
+        assertEquals(listOf(a1.key),soleHost.single().second.map {it.key})
+    }
 }

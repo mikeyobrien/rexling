@@ -7,7 +7,7 @@ data class ProgramIdentity(val kind: ProgramKind, val label: String, val executa
     /** These agents keep the terminal cursor at the input row while drawing their own. */
     internal val supportsHiddenCursorInput: Boolean get() = when(kind) {
         ProgramKind.CLAUDE, ProgramKind.CODEX -> true
-        ProgramKind.TERMINAL -> executable == "pi"
+        ProgramKind.TERMINAL -> executable == "pi" || executable == "hermes"
         else -> false
     }
 

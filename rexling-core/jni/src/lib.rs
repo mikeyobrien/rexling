@@ -144,12 +144,11 @@ pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_readUpdate(
         _=>{let _=env.throw_new("java/lang/IllegalStateException","Native update failed");std::ptr::null_mut()}}
 }
 
-/// Packets waiting to be copied out, and the buffers they are built in, by handle.
-/// `true` marks a packet the caller's buffer was too small for; the next call returns it.
-static TRANSFERS: OnceLock<Mutex<HashMap<u64, (Vec<u8>, bool)>>> = OnceLock::new();
-/// Copy the next update into a direct buffer the caller owns and reuses, so a video frame
-/// allocates nothing on the Java heap. Returns the packet's length, 0 when there is none, or
-/// the negated length when the buffer is too small.
+/// Overflow packets waiting for the caller to grow its direct buffer and retry, by handle.
+static TRANSFERS: OnceLock<Mutex<HashMap<u64, Vec<u8>>>> = OnceLock::new();
+/// Encode the next update directly into a direct buffer the caller owns and reuses, so a video
+/// frame allocates nothing on the Java heap or an intermediate native Vec on the fast path. Returns
+/// the packet's length, 0 when there is none, or the negated length when the buffer is too small.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_readUpdateInto(
     mut env: JNIEnv, _class: JClass, handle: jlong, after: jlong, buffer: jni::objects::JByteBuffer,
@@ -160,31 +159,47 @@ pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_readUpdateInto(
         let shared=sessions().lock().map_err(|_|anyhow::anyhow!("registry unavailable"))?
             .get(&(handle as u64)).map(|s|s.shared.clone()).ok_or_else(||anyhow::anyhow!("closed"))?;
         let mut transfers=TRANSFERS.get_or_init(||Mutex::new(HashMap::new())).lock().map_err(|_|anyhow::anyhow!("transfer unavailable"))?;
-        let (packet,waiting)=transfers.entry(handle as u64).or_default();
-        if !*waiting {
-            let mut state=shared.lock().map_err(|_|anyhow::anyhow!("state unavailable"))?;
-            *packet=updates::encode_reusing(&mut state,after.max(0) as u64,std::mem::take(packet));
+        if let Some(packet)=transfers.remove(&(handle as u64)) {
+            let length=i32::try_from(packet.len())?;
+            if packet.len()>capacity {
+                transfers.insert(handle as u64,packet);
+                return Ok(-length);
+            }
+            // The caller owns `capacity` bytes at `address` for the duration of this call.
+            unsafe {std::ptr::copy_nonoverlapping(packet.as_ptr(),address,packet.len());}
+            return Ok(length);
         }
-        let length=i32::try_from(packet.len())?;
-        *waiting=packet.len()>capacity;
-        if *waiting {return Ok(-length);}
-        // The caller owns `capacity` bytes at `address` for the duration of this call.
-        unsafe {std::ptr::copy_nonoverlapping(packet.as_ptr(),address,packet.len());}
-        Ok(length)
+        let mut state=shared.lock().map_err(|_|anyhow::anyhow!("state unavailable"))?;
+        let slice=unsafe {std::slice::from_raw_parts_mut(address,capacity)};
+        match updates::encode_into_slice(&mut state,after.max(0) as u64,slice) {
+            updates::DirectEncode::Empty=>Ok(0),
+            updates::DirectEncode::Written(len)=>Ok(i32::try_from(len)?),
+            updates::DirectEncode::Overflow(packet)=>{
+                let length=i32::try_from(packet.len())?;
+                transfers.insert(handle as u64,packet);
+                Ok(-length)
+            }
+        }
     });
     match result {Ok(Ok(length))=>length,
         _=>{let _=env.throw_new("java/lang/IllegalStateException","Native update failed");0}}
 }
 
-/// Turns straight-alpha RGBA into the premultiplied RGBA an Android bitmap stores, in place.
+/// Turns straight-alpha RGBA into the premultiplied RGBA an Android bitmap stores, in a single pass.
 /// Returns whether every pixel was opaque, in which case nothing changed. Rounds as Skia does,
 /// so a picture looks the same as one Android premultiplied itself.
 fn premultiply(pixels: &mut [u8]) -> bool {
     let pixels=pixels.as_chunks_mut::<4>().0;
-    if pixels.iter().all(|pixel|pixel[3]==255) {return true;}
-    for pixel in pixels {
+    let Some(first)=pixels.iter().position(|pixel|pixel[3]!=255) else {return true;};
+    for pixel in &mut pixels[first..] {
         let alpha=u32::from(pixel[3]);
         if alpha==255 {continue;}
+        if alpha==0 {
+            pixel[0]=0;
+            pixel[1]=0;
+            pixel[2]=0;
+            continue;
+        }
         for channel in &mut pixel[..3] {
             let scaled=u32::from(*channel)*alpha+128;
             *channel=((scaled+(scaled>>8))>>8) as u8;
@@ -221,6 +236,10 @@ mod pixel_tests {
         let mut mixed=[255,128,1,128, 9,9,9,255, 200,100,50,0, 255,255,255,254];
         assert!(!super::premultiply(&mut mixed));
         assert_eq!(mixed,[128,64,1,128, 9,9,9,255, 0,0,0,0, 254,254,254,254]);
+        // Leading opaque prefix before first translucent pixel must remain untouched while tail premultiplies.
+        let mut late=[12,34,56,255, 78,90,12,255, 200,100,50,1, 255,0,255,127, 42,43,44,0];
+        assert!(!super::premultiply(&mut late));
+        assert_eq!(late,[12,34,56,255, 78,90,12,255, 1,0,0,1, 127,0,127,127, 0,0,0,0]);
     }
 }
 

@@ -216,4 +216,140 @@ class TerminalUpdatesTest {
         assertEquals("new",next.lines[1].single().text)
     }
 
+    private fun rxt9ImagePacket(revision: Long,flag: Int,opaqueFlag: Int,includeAsset: Boolean=true,rowChanged: Boolean=false,metadata: String=""): ByteArray {
+        val out=ByteArrayOutputStream()
+        fun n(value: Long,size: Int) {repeat(size) {out.write((value ushr (8*it)).toInt() and 255)}}
+        fun text(value: String) {val bytes=value.toByteArray();n(bytes.size.toLong(),4);out.write(bytes)}
+        out.write("RXT9".toByteArray());n(revision,8);text(metadata);n(flag.toLong(),1)
+        n(2,2);n(1,2);n(-1,4);n(-1,4);n(-1,4);n(0,4)
+        n(1,8);n(0,8);n(1,8);n(0,1);n(1,1);n(0,2)
+        if(flag==3 || rowChanged) {
+            n(1,2);n(0,2);n(1,2);n(0,2);n(1,1);n(0,4);n(-1,4);n(0,4);text("x");n(0,2);n(0,2)
+        } else {
+            n(0,2)
+        }
+        n(0,1);n(0,1);n(8,4);n(16,4)
+        if(includeAsset) {
+            n(1,2);n(9,4);n(revision,8);n(1,4);n(1,4);n(opaqueFlag.toLong(),1);n(4,4)
+            out.write(byteArrayOf(10,20,30,if(opaqueFlag==1) -1 else 128.toByte()))
+        } else {
+            n(0,2)
+        }
+        n(1,2);n(9,4);n(if(includeAsset) revision else 1L,8);n(0,1);n(0,4);n(0,4);n(0,4)
+        for(v in listOf(0,0,8,16,0,0,1,1)) n(v.toLong(),4)
+        n(-1,4);n(-1,4);n(0,2)
+        return out.toByteArray()
+    }
+
+    @Test fun rxt9PropagatesOpaqueFlagAvoidsFlattenAndEmitsScreenOnlyOnImageDelta() {
+        val seenOpaque=mutableListOf<Boolean?>()
+        val decoder=TerminalUpdates({ id,g,w,h,_,opaque ->
+            seenOpaque+=opaque
+            TerminalImage(id,g,w,h,null)
+        })
+        val first=decoder.decodeUpdate(rxt9ImagePacket(1,flag=3,opaqueFlag=1,metadata="""{"phase":"connected"}""")) as TerminalUpdate.Full
+        assertEquals(listOf<Boolean?>(true),seenOpaque)
+        val baseScreen=first.state.screen!!
+
+        val imageOnly=decoder.decodeUpdate(rxt9ImagePacket(2,flag=2,opaqueFlag=0)) as TerminalUpdate.ScreenOnly
+        assertEquals(listOf<Boolean?>(true,false),seenOpaque)
+        assertEquals(2L,imageOnly.revision)
+        assertSame(baseScreen.lines,imageOnly.screen.lines)
+        assertSame(baseScreen.cells,imageOnly.screen.cells)
+
+        // decode() materializes ScreenOnly into AppState for existing snapshot consumers.
+        val nextState=decoder.decode(ByteBuffer.wrap(rxt9ImagePacket(3,flag=2,opaqueFlag=1)))
+        assertEquals(3L,nextState.revision)
+        assertSame(baseScreen.lines,nextState.screen!!.lines)
+
+        // Reserved image flag bits > 1 must be rejected without advancing revision.
+        assertTrue(runCatching {decoder.decodeUpdate(rxt9ImagePacket(4,flag=2,opaqueFlag=2))}.isFailure)
+        assertEquals(3L,decoder.revision)
+    }
+
+    @Test fun linkIndexReusesCachedRowsAcrossImageOnlyFramesWithIdenticalLineRefs() {
+        val lines=listOf(
+            listOf(TerminalCell(0,0,"https://example.com",-1,0,0,19)),
+            emptyList(),
+        )
+        val flat=lines.flatten()
+        val imgA=TerminalImage(1,1,1,1,null)
+        val imgB=TerminalImage(1,2,1,1,null)
+        val screenA=TerminalScreen(20,2,null,null,-1,0,flat,lines=lines,
+            images=listOf(TerminalImagePlacement(imgA,0,0,0,0,0,0,8,16,0,0,1,1)))
+        val screenB=TerminalScreen(20,2,null,null,-1,0,flat,lines=lines,
+            images=listOf(TerminalImagePlacement(imgB,0,0,0,0,0,0,8,16,0,0,1,1)))
+        val index=TerminalLinks.Index()
+        val first=index.update(screenA)
+        val second=index.update(screenB)
+        assertSame(first,second)
+        assertEquals(1,second[0].size)
+    }
+
+    @Test fun rxt9DecodesStyledAndColoredUnderlineRangesAndRejectsInvalidStyles() {
+        fun underlinePacket(rev: Long,style: Int,color: Int): ByteArray {
+            val out=ByteArrayOutputStream()
+            fun n(value: Long,size: Int) {repeat(size) {out.write((value ushr (8*it)).toInt() and 255)}}
+            fun text(value: String) {val b=value.toByteArray();n(b.size.toLong(),4);out.write(b)}
+            out.write("RXT9".toByteArray());n(rev,8);text("{}");n(3,1)
+            n(3,2);n(1,2);n(-1,4);n(-1,4);n(-1,4);n(0,4)
+            n(1,8);n(0,8);n(1,8);n(0,1);n(1,1);n(0,2);n(1,2)
+            n(0,2);n(3,2)
+            for(col in 0 until 3) {n(col.toLong(),2);n(1,1);n(64,4);n(-1,4);n(0,4);text("x")}
+            n(0,2) // hyperlinks
+            n(1,2);n(1,2);n(3,2);n(style.toLong(),1);n(color.toLong(),4)
+            n(0,1);n(0,1);n(8,4);n(16,4);n(0,2);n(0,2);n(-1,4);n(-1,4);n(0,2)
+            return out.toByteArray()
+        }
+        val decoder=TerminalUpdates()
+        val cells=decoder.decodeUpdate(underlinePacket(1,style=3,color=0xffff3311.toInt())).let {it as TerminalUpdate.Full;it.state.screen!!.lines[0]}
+        assertEquals(1,cells[0].effectiveUnderlineStyle);assertEquals(0,cells[0].underlineColor)
+        assertEquals(3,cells[1].effectiveUnderlineStyle);assertEquals(0xffff3311.toInt(),cells[1].underlineColor)
+        assertEquals(3,cells[2].effectiveUnderlineStyle);assertEquals(0xffff3311.toInt(),cells[2].underlineColor)
+        assertTrue(runCatching {decoder.decodeUpdate(underlinePacket(2,style=6,color=0))}.isFailure)
+        assertEquals(1L,decoder.revision)
+    }
+
+    @Test fun bitmapPoolQuarantinesDrawnImagesWaitsTwoDrawsSkipsPinnedAndRespectsBudget() {
+        val pool=BitmapPool<String>(maxBytes=200L,byteSize={100L})
+        val img1=TerminalImage(1,1,5,5,null).apply {wasDrawn=true}
+        pool.retire(img1,"surf-1",replacedByRev=2L)
+        // Not yet drawn at rev 2 and fewer than 2 subsequent draws completed -> still quarantined.
+        assertNull(pool.acquire(5,5))
+        pool.onFrameDrawn(2L)
+        assertNull(pool.acquire(5,5))
+        pool.onFrameDrawn(3L)
+        assertEquals("surf-1",pool.acquire(5,5))
+
+        // Un-drawn coalesced frame is ready as soon as replacing rev is drawn.
+        val undrawn=TerminalImage(2,1,5,5,null)
+        pool.retire(undrawn,"surf-2",replacedByRev=4L)
+        assertNull(pool.acquire(5,5))
+        pool.onFrameDrawn(4L)
+        assertNull(pool.acquire(6,6)) // Dimension isolation.
+        assertEquals("surf-2",pool.acquire(5,5))
+
+        // Pinned image (held by selection) must never enter reuse pool.
+        val pinned=TerminalImage(3,1,5,5,null)
+        pinned.pin()
+        pool.retire(pinned,"surf-pinned",replacedByRev=5L)
+        pool.onFrameDrawn(5L)
+        assertNull(pool.acquire(5,5))
+        pinned.unpin()
+
+        // Budget eviction drops oldest entries so total bytes stays <= maxBytes.
+        val a=TerminalImage(4,1,4,4,null)
+        val b=TerminalImage(5,1,4,4,null)
+        val c=TerminalImage(6,1,4,4,null)
+        pool.retire(a,"old",replacedByRev=6L)
+        pool.retire(b,"mid",replacedByRev=6L)
+        pool.retire(c,"new",replacedByRev=6L)
+        pool.onFrameDrawn(6L)
+        val reused=listOfNotNull(pool.acquire(4,4),pool.acquire(4,4),pool.acquire(4,4))
+        assertEquals(listOf("mid","new"),reused)
+
+        pool.clear()
+        assertNull(pool.acquire(4,4))
+    }
+
 }

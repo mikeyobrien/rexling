@@ -105,7 +105,8 @@ internal class SwitcherModel(
     val moveTab: (String,String?)->Boolean={_,_->false},val movePane: (String,String,String?)->Boolean={_,_,_->false},
     val floatPane: (String,String)->Boolean={_,_->false},val dockPane: (String,String,String,PaneSplit)->Boolean={_,_,_,_->false},
     val openSession: (String)->Unit={},val newSession: ()->Unit={},val refreshSessions: ()->Unit={},
-    val closeSession: (SessionTarget)->Unit={},val renameSession: (SessionTarget,String)->Boolean={_,_->false})
+    val closeSession: (SessionTarget)->Unit={},val renameSession: (SessionTarget,String)->Boolean={_,_->false},
+    val serverIcon: ServerIcon?=null)
 
 /** What each row of a [SwitcherModel] can do: its menu, how it closes and what it reorders among. */
 internal class RowManager(private val rows: RowsState,private val model: SwitcherModel) {

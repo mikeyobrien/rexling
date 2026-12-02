@@ -59,6 +59,13 @@ class TerminalView(context: Context) : View(context) {
     var interactive = true
         set(value) {if(field!=value) {field=value;if(!value) {pointerPress=null;mouseTouch=false;clearSelection()};refreshCursorBlink()}}
     private var selection: TerminalSelection?=null
+        set(value) {
+            if(field!==value) {
+                field?.frame?.images?.forEach {it.image.unpin()}
+                field=value
+                value?.frame?.images?.forEach {it.image.pin()}
+            }
+        }
     private var selectionMode: ActionMode?=null
     private var selectionLink: TerminalLink?=null
     private var selectionInputTarget: String?=null
@@ -176,6 +183,70 @@ class TerminalView(context: Context) : View(context) {
         set(value) { if (field != value) { field = value; metrics(); invalidate() } }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val backgroundPaint = Paint() // Cell fills must meet without antialiased seams.
+    private val underlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+    private val underlinePath = android.graphics.Path()
+    private var cachedDashDensity = 0f
+    private var dottedEffect: android.graphics.PathEffect? = null
+    private var dashedEffect: android.graphics.PathEffect? = null
+    private fun underlineY(rowTop: Float): Float {
+        val stroke = resources.displayMetrics.density.coerceAtLeast(1f)
+        val offset = (stroke * 1.5f).coerceAtLeast(1.5f)
+        return (rowTop + baseline + offset).coerceAtMost(rowTop + cellHeight - stroke * 0.5f)
+    }
+    private fun underlineDash(dotted: Boolean, stroke: Float): android.graphics.PathEffect {
+        val density = resources.displayMetrics.density
+        if (density != cachedDashDensity || dottedEffect == null || dashedEffect == null) {
+            cachedDashDensity = density
+            dottedEffect = android.graphics.DashPathEffect(floatArrayOf(stroke, (stroke * 1.6f).coerceAtLeast(2f)), 0f)
+            dashedEffect = android.graphics.DashPathEffect(floatArrayOf((cellWidth * 0.5f).coerceAtLeast(stroke * 2f), (cellWidth * 0.3f).coerceAtLeast(stroke * 1.5f)), 0f)
+        }
+        return if (dotted) dottedEffect!! else dashedEffect!!
+    }
+    private fun drawStyledUnderline(canvas: Canvas, x: Float, allocated: Float, style: Int, color: Int, alpha: Int) {
+        val stroke = resources.displayMetrics.density.coerceAtLeast(1f)
+        val uy = underlineY(0f)
+        underlinePaint.color = color
+        underlinePaint.alpha = alpha
+        underlinePaint.pathEffect = null
+        underlinePaint.strokeWidth = stroke
+        when (style) {
+            1 -> canvas.drawLine(x, uy, x + allocated, uy, underlinePaint)
+            2 -> {
+                val thin = (stroke * 0.65f).coerceAtLeast(1f)
+                val sep = (thin * 1.4f).coerceAtLeast(1.5f)
+                val mid = (uy - sep * 0.5f).coerceIn(baseline + thin, (cellHeight - sep - thin * 0.5f).coerceAtLeast(baseline + thin))
+                underlinePaint.strokeWidth = thin
+                canvas.drawLine(x, mid, x + allocated, mid, underlinePaint)
+                canvas.drawLine(x, mid + sep, x + allocated, mid + sep, underlinePaint)
+            }
+            3 -> {
+                val amp = stroke.coerceAtMost(((cellHeight - baseline - stroke).coerceAtLeast(1f)) * 0.5f)
+                val step = (cellWidth * 0.45f).coerceAtLeast(stroke * 2f)
+                val mid = uy.coerceIn(baseline + amp, (cellHeight - amp - stroke * 0.5f).coerceAtLeast(baseline + amp))
+                underlinePath.rewind()
+                underlinePath.moveTo(x, mid)
+                var cx = x
+                var dir = -1f
+                val end = x + allocated
+                while (cx < end - 0.5f) {
+                    val nx = minOf(end, cx + step)
+                    val frac = (nx - cx) / step
+                    underlinePath.quadTo((cx + nx) * 0.5f, mid + dir * amp * 2f * frac, nx, mid)
+                    cx = nx
+                    dir = -dir
+                }
+                canvas.drawPath(underlinePath, underlinePaint)
+            }
+            4 -> {
+                underlinePaint.pathEffect = underlineDash(dotted = true, stroke = stroke)
+                canvas.drawLine(x, uy, x + allocated, uy, underlinePaint)
+            }
+            5 -> {
+                underlinePaint.pathEffect = underlineDash(dotted = false, stroke = stroke)
+                canvas.drawLine(x, uy, x + allocated, uy, underlinePaint)
+            }
+        }
+    }
     private val fadePaint = Paint()
     private var fadeKey = 0L
     /**
@@ -255,16 +326,30 @@ class TerminalView(context: Context) : View(context) {
      * lines that scrolled off the top show through there instead of an empty band.
      */
     private var historyPeek = 0f
+    private var insetTopBase = 0f
+    internal var peekTopPx: (() -> Int)? = null
+    private fun syncPeek(): Boolean {
+        val provider = peekTopPx ?: return false
+        val peek = provider().coerceAtLeast(0).toFloat()
+        val nextTop = insetTopBase + peek
+        if (peek == historyPeek && nextTop == insetTop) return false
+        historyPeek = peek
+        insetTop = nextTop
+        clearRows()
+        return true
+    }
     /** How far the keyboard has moved this view up; the top fade follows the edge that is still visible. */
     var viewportShift: Int = 0
         set(value) {if(field!=value) {field=value;invalidate()}}
     fun setTerminalPaddingDp(horizontal: Int, top: Int, bottom: Int, peekPx: Int = 0) {
         val density = resources.displayMetrics.density
         val h = (horizontal * density).roundToInt().toFloat()
-        val t = (top * density).roundToInt().toFloat() + peekPx
+        insetTopBase = (top * density).roundToInt().toFloat()
+        val peek = (peekTopPx?.invoke() ?: peekPx).coerceAtLeast(0).toFloat()
+        val t = insetTopBase + peek
         val b = (bottom * density).roundToInt().toFloat()
-        if (h == insetHorizontal && t == insetTop && b == insetBottom && peekPx.toFloat() == historyPeek) return
-        historyPeek = peekPx.toFloat()
+        if (h == insetHorizontal && t == insetTop && b == insetBottom && peek == historyPeek) return
+        historyPeek = peek
         insetHorizontal = h; insetTop = t; insetBottom = b
         configureRendering();clearRows();reportDimensions();reportCursorViewport(); invalidate()
     }
@@ -297,7 +382,11 @@ class TerminalView(context: Context) : View(context) {
         val next = max(1, floor(contentWidth / desiredCellWidth).toInt()) to max(1, floor(contentHeight / desiredCellHeight).toInt())
         if (width > 0 && height > 0 && (force || next != dimensions)) { dimensions = next; onDimensions(next.first, next.second) }
     }
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {scrollMotion.reset();clearSelection();configureRendering();reportDimensions();reportCursorViewport()}
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {scrollMotion.reset();clearSelection();syncPeek();configureRendering();reportDimensions();reportCursorViewport()}
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (syncPeek()) {configureRendering();reportDimensions();reportCursorViewport();invalidate()}
+    }
     override fun onDraw(canvas: Canvas) {
         val frame = selection?.frame ?: screen ?: return
         val saved = canvas.save()
@@ -319,66 +408,94 @@ class TerminalView(context: Context) : View(context) {
         val paddingCursor=if(allowHiddenCursorInput && frame.cursorX==null && frame.cursorY==null &&
             frame.scroll.below==0L && anchorRow in 0 until visibleRows) {
             frame.lines[anchorRow].firstOrNull {cell->
-                cell.x==frame.cursorAnchorX && cell.x<visibleColumns && cell.width>0 && cell.attributes and 8!=0 &&
+                cell.x==frame.cursorAnchorX && cell.x<visibleColumns && cell.width>0 &&
+                    (cell.attributes and 8!=0 || palette.background(cell)!=palette.background) &&
                     (cell.x==0 || cell.x+cell.width>=visibleColumns || anchorRow==0 || anchorRow==visibleRows-1)
             }
         } else null
         val slide=slideFor(frame)
         if(slide!=0f) {canvas.save();canvas.clipRect(0f,insetTop-historyPeek,width.toFloat(),height-insetBottom);canvas.translate(0f,-slide)}
-        if(frame.images.isEmpty()) {
-        if(slide<0f || historyPeek>0f) frame.above.forEachIndexed {i,row->
-            // At rest only the few rows under the header can be seen; a slide may bring any of them in.
-            val origin=insetTop-(frame.above.size-i)*cellHeight
-            if(slide<0f || origin+cellHeight>0f) drawLooseRow(canvas,row,visibleColumns,origin)
-        }
-        if(slide>0f) frame.below.forEachIndexed {i,row->drawLooseRow(canvas,row,visibleColumns,insetTop+(visibleRows+i)*cellHeight)}
-        for(y in 0 until visibleRows) {
-            val cells=frame.lines[y]
-            val cursor=paddingCursor.takeIf {y==anchorRow}
-            var row=recorded[y]
-            val links=rowLinks[y]
-            if(row==null || !row.recording.valid || !sameCells(row.cells,cells) || row.links!=links || row.paddingCursorColumn!=cursor?.x) {
-                val origin=if(y==0) 0f else insetTop+y*cellHeight
-                val top=if(y==0) insetTop else 0f
-                val bottom=if(y==visibleRows-1) height-origin else top+cellHeight
-                val recording=row?.recording ?: TerminalRowRecording.create(canvas.isHardwareAccelerated)
-                recording.record(width,bottom.toInt().coerceAtLeast(1)) { target ->
-                    drawRow(target,cells,visibleColumns,top,bottom,paddingCursor=cursor)
-                    target.save();target.clipRect(insetHorizontal,top,width-insetHorizontal,top+cellHeight)
-                    backgroundPaint.color=palette.accent;backgroundPaint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
-                    for(link in links) target.drawLine(insetHorizontal+link.start*cellWidth,top+baseline+2,
-                        insetHorizontal+link.end*cellWidth,top+baseline+2,backgroundPaint)
-                    target.restore()
+        fun drawRecordedRows() {
+            for(y in 0 until visibleRows) {
+                val cells=frame.lines[y]
+                val cursor=paddingCursor.takeIf {y==anchorRow}
+                val links=rowLinks[y]
+                if(cells.isEmpty() && links.isEmpty() && cursor==null) {
+                    recorded[y]?.let {it.recording.release();recorded[y]=null}
+                    continue
                 }
-                row=RecordedRow(cells,recording,links,cursor?.x);recorded[y]=row;recordedRowCount++
-            }
-            canvas.save();canvas.translate(0f,if(y==0) 0f else insetTop+y*cellHeight)
-            row.recording.draw(canvas);canvas.restore()
-        }
-        } else {
-            fun images(layer: Int)=terminalImages.draw(canvas,frame,layer,insetHorizontal,insetTop,width-insetHorizontal,height-insetBottom,cellWidth,cellHeight)
-            fun rows(pass: Int) {
-                for(y in 0 until visibleRows) {
+                var row=recorded[y]
+                if(row==null || !row.recording.valid || !sameCells(row.cells,cells) || row.links!=links || row.paddingCursorColumn!=cursor?.x) {
                     val origin=if(y==0) 0f else insetTop+y*cellHeight
                     val top=if(y==0) insetTop else 0f
                     val bottom=if(y==visibleRows-1) height-origin else top+cellHeight
-                    val save=canvas.save();canvas.translate(0f,origin)
-                    drawRow(canvas,frame.lines[y],visibleColumns,top,bottom,pass,paddingCursor.takeIf {y==anchorRow})
-                    if(pass==2) {
-                        canvas.save();canvas.clipRect(insetHorizontal,top,width-insetHorizontal,top+cellHeight)
-                        backgroundPaint.color=palette.accent;backgroundPaint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
-                        for(link in rowLinks[y]) canvas.drawLine(insetHorizontal+link.start*cellWidth,top+baseline+2,insetHorizontal+link.end*cellWidth,top+baseline+2,backgroundPaint)
-                        canvas.restore()
+                    val recording=row?.recording ?: TerminalRowRecording.create(canvas.isHardwareAccelerated)
+                    recording.record(width,bottom.toInt().coerceAtLeast(1)) { target ->
+                        drawRow(target,cells,visibleColumns,top,bottom,paddingCursor=cursor)
+                        if(links.isNotEmpty()) {
+                            target.save();target.clipRect(insetHorizontal,top,width-insetHorizontal,top+cellHeight)
+                            backgroundPaint.color=palette.accent;backgroundPaint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
+                            val uy=underlineY(top)
+                            for(link in links) target.drawLine(insetHorizontal+link.start*cellWidth,uy,
+                                insetHorizontal+link.end*cellWidth,uy,backgroundPaint)
+                            target.restore()
+                        }
                     }
-                    canvas.restoreToCount(save)
+                    row=RecordedRow(cells,recording,links,cursor?.x);recorded[y]=row;recordedRowCount++
                 }
+                canvas.save();canvas.translate(0f,if(y==0) 0f else insetTop+y*cellHeight)
+                row.recording.draw(canvas);canvas.restore()
             }
-            images(0);rows(1);images(1);rows(2);images(2)
+        }
+        if(frame.images.isEmpty()) {
+            if(slide<0f || historyPeek>0f) frame.above.forEachIndexed {i,row->
+                // At rest only the few rows under the header can be seen; a slide may bring any of them in.
+                val origin=insetTop-(frame.above.size-i)*cellHeight
+                if(slide<0f || origin+cellHeight>0f) drawLooseRow(canvas,row,visibleColumns,origin)
+            }
+            if(slide>0f) frame.below.forEachIndexed {i,row->drawLooseRow(canvas,row,visibleColumns,insetTop+(visibleRows+i)*cellHeight)}
+            drawRecordedRows()
+        } else {
+            var layerMask=0
+            for(p in frame.images) layerMask=layerMask or (1 shl p.layer)
+            fun images(layer: Int)=terminalImages.draw(canvas,frame,layer,insetHorizontal,insetTop,width-insetHorizontal,height-insetBottom,cellWidth,cellHeight)
+            if(layerMask and (1 shl 1)==0) {
+                if(layerMask and 1!=0) images(0)
+                drawRecordedRows()
+                if(layerMask and 4!=0) images(2)
+            } else {
+                fun rows(pass: Int) {
+                    for(y in 0 until visibleRows) {
+                        val cells=frame.lines[y]
+                        val cursor=paddingCursor.takeIf {y==anchorRow}
+                        val links=if(pass==2) rowLinks[y] else emptyList()
+                        if(cells.isEmpty() && links.isEmpty() && cursor==null) continue
+                        val origin=if(y==0) 0f else insetTop+y*cellHeight
+                        val top=if(y==0) insetTop else 0f
+                        val bottom=if(y==visibleRows-1) height-origin else top+cellHeight
+                        val save=canvas.save();canvas.translate(0f,origin)
+                        drawRow(canvas,cells,visibleColumns,top,bottom,pass,cursor)
+                        if(pass==2 && links.isNotEmpty()) {
+                            canvas.save();canvas.clipRect(insetHorizontal,top,width-insetHorizontal,top+cellHeight)
+                            backgroundPaint.color=palette.accent;backgroundPaint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
+                            val uy=underlineY(top)
+                            for(link in links) canvas.drawLine(insetHorizontal+link.start*cellWidth,uy,insetHorizontal+link.end*cellWidth,uy,backgroundPaint)
+                            canvas.restore()
+                        }
+                        canvas.restoreToCount(save)
+                    }
+                }
+                if(layerMask and 1!=0) images(0)
+                rows(1)
+                images(1)
+                rows(2)
+                if(layerMask and 4!=0) images(2)
+            }
             mediaMetrics.drawn(frame)
         }
         if(slide!=0f) canvas.restore()
         canvas.save()
-        canvas.clipRect(insetHorizontal,insetTop,width-insetHorizontal,height-insetBottom)
+        canvas.clipRect(insetHorizontal,(insetTop-historyPeek).coerceAtLeast(0f),width-insetHorizontal,height-insetBottom)
         canvas.translate(insetHorizontal,insetTop-slide)
         if (selection==null && frame.cursorX != null && frame.cursorY != null) {
             val cell=frame.lines.getOrNull(frame.cursorY)?.firstOrNull {it.x==frame.cursorX && it.width>0}
@@ -398,24 +515,36 @@ class TerminalView(context: Context) : View(context) {
                     else->canvas.drawRect(x,y,x+cursorWidth,y+cellHeight,backgroundPaint)
                 }
             }
-            if(cursorLit && frame.cursorStyle==1 && cell!=null && cell.text.isNotEmpty() && cell.attributes and 16==0) {
+            if(cursorLit && frame.cursorStyle==1 && cell!=null && cell.text.isNotEmpty() && cell.text.codePointAt(0)!=0x10eeee && cell.attributes and 16==0) {
                 paint.color=palette.cursorText;paint.alpha=255
                 paint.typeface=fonts.typefaceFor(cell.attributes and 3,cell.text)
                 val advance=advance(cell.text,cell.attributes and 3)
                 canvas.save();canvas.clipRect(x,y,x+cursorWidth,y+cellHeight)
-                if(advance>cursorWidth) canvas.scale(cursorWidth/advance,1f,x,y)
-                canvas.drawText(cell.text,x+((cursorWidth-advance)/2f).coerceAtLeast(0f),y+baseline,paint)
+                if(advance>cursorWidth) {
+                    val s=cursorWidth/advance
+                    canvas.scale(s,s,x+cursorWidth/2f,y+cellHeight/2f)
+                }
+                canvas.drawText(cell.text,x+(cursorWidth-advance)/2f,y+baseline,paint)
                 canvas.restore()
             }
-            if (composing.isNotEmpty()) {
-                paint.typeface = fonts.typefaceFor(0,composing);paint.color=android.graphics.Color.WHITE
+        }
+        if(selection==null && composing.isNotEmpty()) {
+            val compX=frame.cursorX ?: frame.cursorAnchorX.takeIf {allowHiddenCursorInput}
+            val compY=frame.cursorY ?: frame.cursorAnchorY.takeIf {allowHiddenCursorInput}
+            if(compX!=null && compY!=null) {
+                paint.typeface=fonts.typefaceFor(0,composing);paint.color=palette.cursorText;paint.alpha=255
+                paint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
                 val composingWidth=max(cellWidth,paint.measureText(composing))
-                canvas.drawRect(x,y,x+composingWidth,y+cellHeight,backgroundPaint)
-                canvas.drawText(composing, x, y + baseline, paint)
-                canvas.drawLine(x, y + baseline + 2, x + composingWidth, y + baseline + 2, paint)
+                val drawX=(compX*cellWidth).coerceAtMost((contentWidth-composingWidth).coerceAtLeast(0f))
+                val drawY=compY*cellHeight
+                backgroundPaint.color=palette.accent
+                canvas.drawRect(drawX,drawY,drawX+composingWidth,drawY+cellHeight,backgroundPaint)
+                canvas.drawText(composing,drawX,drawY+baseline,paint)
+                val uy=underlineY(drawY)
+                canvas.drawLine(drawX,uy,drawX+composingWidth,uy,paint)
                 if(composingCursor<composing.length) {
-                    val caret=x+paint.measureText(composing,0,composingCursor.coerceIn(0,composing.length))
-                    canvas.drawLine(caret,y+2,caret,y+cellHeight-2,paint)
+                    val caret=drawX+paint.measureText(composing,0,composingCursor.coerceIn(0,composing.length))
+                    canvas.drawLine(caret,drawY+2,caret,drawY+cellHeight-2,paint)
                 }
             }
         }
@@ -434,7 +563,8 @@ class TerminalView(context: Context) : View(context) {
         if(a.size!=b.size) return false
         for(i in a.indices) {val x=a[i];val y=b[i]
             if(x.x!=y.x || x.width!=y.width || x.attributes!=y.attributes || x.foreground!=y.foreground ||
-                x.background!=y.background || x.text!=y.text || x.hyperlink!=y.hyperlink) return false}
+                x.background!=y.background || x.text!=y.text || x.hyperlink!=y.hyperlink ||
+                x.underlineStyle!=y.underlineStyle || x.underlineColor!=y.underlineColor) return false}
         return true
     }
     /**
@@ -515,24 +645,39 @@ class TerminalView(context: Context) : View(context) {
     }
     private fun drawRow(canvas: Canvas,cells: List<TerminalCell>,columns: Int,top: Float,bottom: Float,pass: Int=0,
         paddingCursor: TerminalCell?=null) {
-        var start=0;var end=0;var color=0
-        fun flush() {
+        fun cellBg(cell: TerminalCell)=if(cell.attributes and 8!=0) palette.foreground(cell) else palette.background(cell)
+        var start=0;var end=0;var color=0;var runCells=0;var prevBg=palette.background
+        fun flush(nextBg: Int) {
             if(pass==2 || end<=start || start>=columns) return
             val left=if(start==0) 0f else insetHorizontal+start*cellWidth
             val right=if(end>=columns) width.toFloat() else insetHorizontal+end*cellWidth
             // The first row's fill covers the padding above it, but not the band under a floating header.
             val fillTop=if(top>0f) historyPeek.coerceAtMost(top) else 0f
-            if(paddingCursor!=null && start==paddingCursor.x && end==start+paddingCursor.width) {
-                // An agent can draw its caret with reverse video while keeping the hardware
-                // cursor hidden. Extend the original cell background into the padding.
-                val base=palette.background(paddingCursor)
-                if(base!=palette.background) {
-                    backgroundPaint.color=base
+            fun drawCursorCell(fill: Int) {
+                if(fill!=palette.background) {
+                    backgroundPaint.color=fill
                     canvas.drawRect(left,fillTop,right,bottom,backgroundPaint)
                 }
                 backgroundPaint.color=color
                 canvas.drawRect(insetHorizontal+start*cellWidth,top,
                     minOf(insetHorizontal+end*cellWidth,width-insetHorizontal),minOf(top+cellHeight,bottom),backgroundPaint)
+            }
+            if(paddingCursor!=null && start==paddingCursor.x && end==start+paddingCursor.width) {
+                // An agent can draw its caret with reverse video or an explicit cell background while keeping
+                // the hardware cursor hidden. Extend the underlying background into padding, not the caret.
+                val base=if(paddingCursor.attributes and 8!=0) palette.background(paddingCursor) else when {
+                    start==0 -> nextBg
+                    end>=columns -> prevBg
+                    prevBg==nextBg -> prevBg
+                    else -> color
+                }
+                if(paddingCursor.attributes and 8!=0 || (runCells==1 && base!=color)) {
+                    drawCursorCell(base);return
+                }
+            }
+            if((bottom>top+cellHeight || fillTop<top) && start>0 && end<columns && runCells==1 && prevBg==nextBg && prevBg!=color) {
+                // An isolated 1-cell software cursor on an edge row must not stretch into top/bottom padding.
+                drawCursorCell(prevBg)
             } else if(color!=palette.background) {
                 backgroundPaint.color=color
                 canvas.drawRect(left,fillTop,right,bottom,backgroundPaint)
@@ -540,47 +685,75 @@ class TerminalView(context: Context) : View(context) {
         }
         for(cell in cells) {
             if(cell.width==0 && cell.x<end) continue
-            val next=if(cell.attributes and 8!=0) palette.foreground(cell) else palette.background(cell)
-            if(cell.x!=end || next!=color) {flush();start=cell.x;color=next}
+            val next=cellBg(cell)
+            if(cell.x!=end || next!=color) {
+                val gap=cell.x>end
+                flush(if(gap) palette.background else next)
+                prevBg=if(gap || end<=start) palette.background else color
+                start=cell.x;color=next;runCells=1
+            } else {
+                runCells++
+            }
             end=cell.x+max(1,cell.width)
         }
-        flush()
+        flush(palette.background)
         if(pass==1) return
         canvas.save();canvas.clipRect(insetHorizontal,top,width-insetHorizontal,top+cellHeight)
         canvas.translate(insetHorizontal,top)
         var index=0
         while(index<cells.size) {
             val cell=cells[index++]
-            if(cell.x>=columns || cell.width==0 || cell.text.isEmpty() || cell.text.codePointAt(0)==0x10eeee || cell.attributes and 16!=0) continue
+            if(cell.x>=columns || cell.width==0) continue
+            val hasText=cell.text.isNotEmpty() && cell.text.codePointAt(0)!=0x10eeee && cell.attributes and 16==0
+            val uStyle=cell.effectiveUnderlineStyle
+            val hasStrike=cell.attributes and 32!=0
+            if(!hasText && uStyle==0 && !hasStrike) continue
             val style=cell.attributes and 3
-            paint.typeface=fonts.typefaceFor(style,cell.text)
-            paint.color=textColors.foreground(palette,cell)
-            paint.alpha=if(cell.attributes and 4!=0) 150 else 255
-            var text=cell.text;var width=cell.width
-            val ascii=cell.width==1 && cell.text.length==1 && cell.text[0] in ' '..'~'
+            val fgColor=textColors.foreground(palette,cell)
+            val alpha=if(cell.attributes and 4!=0) 150 else 255
+            var text=cell.text;var runWidth=cell.width
+            val ascii=hasText && cell.width==1 && cell.text.length==1 && cell.text[0] in ' '..'~'
             if(ascii) {
                 val run=StringBuilder(text)
                 while(index<cells.size) {
                     val next=cells[index]
-                    if(next.x!=cell.x+width || next.x>=columns || next.width!=1 || next.text.length!=1 || next.text[0] !in ' '..'~' ||
-                        next.attributes!=cell.attributes || next.foreground!=cell.foreground || next.background!=cell.background) break
-                    run.append(next.text);width++;index++
+                    if(next.x!=cell.x+runWidth || next.x>=columns || next.width!=1 || next.text.length!=1 || next.text[0] !in ' '..'~' ||
+                        next.attributes!=cell.attributes || next.foreground!=cell.foreground || next.background!=cell.background ||
+                        next.underlineStyle!=cell.underlineStyle || next.underlineColor!=cell.underlineColor) break
+                    run.append(next.text);runWidth++;index++
                 }
                 text=run.toString()
+            } else if(!hasText && cell.width==1) {
+                while(index<cells.size) {
+                    val next=cells[index]
+                    val nextHasText=next.text.isNotEmpty() && next.text.codePointAt(0)!=0x10eeee && next.attributes and 16==0
+                    if(nextHasText || next.x!=cell.x+runWidth || next.x>=columns || next.width!=1 ||
+                        next.attributes!=cell.attributes || next.foreground!=cell.foreground || next.background!=cell.background ||
+                        next.underlineStyle!=cell.underlineStyle || next.underlineColor!=cell.underlineColor) break
+                    runWidth++;index++
+                }
             }
-            val x=cell.x*cellWidth;val allocated=width*cellWidth
-            if(text.any {it!=' '}) {
+            val x=cell.x*cellWidth;val allocated=runWidth*cellWidth
+            if(hasText && text.any {it!=' '}) {
+                paint.typeface=fonts.typefaceFor(style,text)
+                paint.color=fgColor
+                paint.alpha=alpha
                 if(ascii) canvas.drawText(text,x,baseline,paint)
                 else {
                     val advance=advance(text,style)
                     canvas.save();canvas.clipRect(x,0f,x+allocated,cellHeight)
-                    if(advance>allocated) canvas.scale(allocated/advance,1f,x,0f)
-                    canvas.drawText(text,x+((allocated-advance)/2f).coerceAtLeast(0f),baseline,paint);canvas.restore()
+                    if(advance>allocated) {
+                        val s=allocated/advance
+                        canvas.scale(s,s,x+allocated/2f,cellHeight/2f)
+                    }
+                    canvas.drawText(text,x+(allocated-advance)/2f,baseline,paint);canvas.restore()
                 }
             }
-            paint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
-            if(cell.attributes and 64!=0) canvas.drawLine(x,baseline+2,x+allocated,baseline+2,paint)
-            if(cell.attributes and 32!=0) canvas.drawLine(x,cellHeight/2,x+allocated,cellHeight/2,paint)
+            if(uStyle!=0) drawStyledUnderline(canvas,x,allocated,uStyle,if(cell.underlineColor!=0) cell.underlineColor else fgColor,alpha)
+            if(hasStrike) {
+                paint.color=fgColor;paint.alpha=alpha;paint.strokeWidth=resources.displayMetrics.density.coerceAtLeast(1f)
+                canvas.drawLine(x,cellHeight/2f,x+allocated,cellHeight/2f,paint)
+            }
             paint.alpha=255
         }
         canvas.restore()
@@ -1196,6 +1369,8 @@ private fun rowContentHash(cells: List<TerminalCell>): Int {
         hash=31*hash+cell.background
         hash=31*hash+cell.text.hashCode()
         hash=31*hash+(cell.hyperlink?.hashCode() ?: 0)
+        hash=31*hash+cell.underlineStyle
+        hash=31*hash+cell.underlineColor
     }
     return hash
 }

@@ -111,8 +111,19 @@ internal object TerminalLinks {
         private var frame: TerminalScreen?=null
         private var groups=emptyMap<Int,Group>()
         private var rows=emptyList<List<TerminalLink>>()
+        private fun sameLineReferences(a: List<List<TerminalCell>>,b: List<List<TerminalCell>>): Boolean {
+            if(a===b) return true
+            if(a.size!=b.size) return false
+            for(i in a.indices) if(a[i]!==b[i]) return false
+            return true
+        }
         fun update(next: TerminalScreen): List<List<TerminalLink>> {
-            if(next===frame) return rows
+            val prev=frame
+            if(next===prev) return rows
+            if(prev!=null && prev.columns==next.columns && prev.rows==next.rows && sameLineReferences(prev.lines,next.lines)) {
+                frame=next
+                return rows
+            }
             val result=MutableList<List<TerminalLink>>(next.rows) {emptyList()};val updated=HashMap<Int,Group>()
             fun flags(row: Int)=next.lines.getOrNull(row)?.firstOrNull()?.attributes ?: 0
             var start=0

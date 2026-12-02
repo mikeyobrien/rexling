@@ -79,13 +79,22 @@ internal val WideListWidth=280.dp
 /** The list collapsed: one tile per tab, so every tab stays a tap away. */
 internal val WideRailWidth=72.dp
 
+internal fun otherSessionGroups(sessions: List<SessionEntry>,currentSession: String): List<Pair<ServerProfile,List<SessionEntry>>> {
+    val currentServerId=sessions.firstOrNull {it.key==currentSession}?.target?.server?.id
+    return sessions.filter {it.key!=currentSession}
+        .groupBy {it.target.server.id}.values
+        .map {it.first().target.server to it}
+        .sortedBy {if(it.first.id==currentServerId) 0 else 1}
+}
+
 /** List-detail on wide screens: the session's tabs, the other sessions, and quick actions. Rows are managed in place, as in the switcher. */
 @Composable internal fun TabListPanel(width: Dp,model: SwitcherModel,onSessions: ()->Unit,onSettings: ()->Unit,onCollapse: ()->Unit) {
     val dim=MaterialTheme.colorScheme.onSurfaceVariant
     val rows=remember {RowsState()}
     val manager=RowManager(rows,model)
     val list=rememberLazyListState()
-    val others=model.sessions.filter {it.key!=model.currentSession}
+    val servers=model.sessions.map {it.target.server.id}.distinct().size
+    val otherGroups=otherSessionGroups(model.sessions,model.currentSession)
     Box(Modifier.width(width).fillMaxHeight().padding(start=8.dp,end=4.dp,bottom=8.dp)) {
         Column(Modifier.fillMaxSize().clip(WideCardShape).background(MaterialTheme.colorScheme.surface)) {
             // Header: the session is the title; the app name adds nothing here.
@@ -96,7 +105,10 @@ internal val WideRailWidth=72.dp
                         Text(model.session,Modifier.weight(1f,fill=false),fontSize=20.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
                         ChromeSymbol(ChromeIcon.CHEVRON,Modifier.size(16.dp),dim)
                     }
-                    if(model.server.isNotBlank()) Text(model.server,fontSize=12.sp,color=dim,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    if(model.server.isNotBlank()) Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp)) {
+                        model.serverIcon?.let {ServerGlyph(it,Modifier.size(13.dp),dim)}
+                        Text(model.server,fontSize=12.sp,color=dim,maxLines=1,overflow=TextOverflow.Ellipsis)
+                    }
                 }
                 Box(Modifier.size(36.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha=.6f))
                     .clickable(enabled=model.canCreate,role=Role.Button,onClick=model.newTab).semantics {contentDescription="New tab"},contentAlignment=Alignment.Center) {
@@ -107,11 +119,25 @@ internal val WideRailWidth=72.dp
             ManagedList(rows,list,model.ready,manager::actions,manager::siblings,manager::move,manager.keys(),
                 Modifier.fillMaxWidth().weight(1f).semantics {contentDescription="Tab list"},contentPadding=PaddingValues(start=4.dp,end=4.dp,bottom=8.dp)) {
                 tabRows(rows,list,model,manager,dividers=false)
-                if(others.isNotEmpty()) item(key="sessions",contentType="label") {
-                    Text("SESSIONS",Modifier.padding(start=18.dp,top=18.dp,bottom=4.dp),fontSize=11.sp,fontWeight=FontWeight.SemiBold,
-                        letterSpacing=1.2.sp,color=dim)
+                if(otherGroups.isNotEmpty()) {
+                    if(servers>1) otherGroups.forEachIndexed {index,(server,group)->
+                        item(key="server:${server.id}",contentType="server") {
+                            Row(Modifier.padding(start=18.dp,end=16.dp,top=if(index==0) 18.dp else 14.dp,bottom=4.dp),
+                                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                ServerGlyph(server.icon,Modifier.size(14.dp),dim)
+                                Text(server.label,fontSize=11.sp,fontWeight=FontWeight.SemiBold,letterSpacing=0.8.sp,color=dim,
+                                    maxLines=1,overflow=TextOverflow.Ellipsis)
+                            }
+                        }
+                        sessionRows(rows,group,model,manager,onOpen={model.openSession(it.key)},dividers=false)
+                    } else {
+                        item(key="sessions",contentType="label") {
+                            Text("SESSIONS",Modifier.padding(start=18.dp,top=18.dp,bottom=4.dp),fontSize=11.sp,fontWeight=FontWeight.SemiBold,
+                                letterSpacing=1.2.sp,color=dim)
+                        }
+                        sessionRows(rows,otherGroups.first().second,model,manager,onOpen={model.openSession(it.key)},dividers=false)
+                    }
                 }
-                sessionRows(rows,others,model,manager,onOpen={model.openSession(it.key)},dividers=false)
             }
             // The footer is part of the card, so it never sits on a row.
             HorizontalDivider(Modifier.padding(horizontal=16.dp),color=MaterialTheme.colorScheme.outline.copy(alpha=.2f))

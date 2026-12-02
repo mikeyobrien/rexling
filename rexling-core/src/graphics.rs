@@ -11,6 +11,7 @@ pub struct Image {
     pub generation: u64,
     pub width: u32,
     pub height: u32,
+    pub opaque: bool,
     pub rgba: Arc<[u8]>,
 }
 #[derive(Clone, Debug)]
@@ -62,6 +63,7 @@ unsafe extern "C" {
     fn rp_animation_tick(terminal: *mut c_void, now: u64, next: *mut u64, playing: *mut u8) -> i32;
     fn rp_graphics_init(decoder: Decoder) -> i32;
     fn rp_graphics_alloc(allocator: *const c_void, len: usize) -> *mut u8;
+    fn rp_graphics_free(allocator: *const c_void, ptr: *mut u8, len: usize);
     fn rp_images(
         terminal: *mut c_void,
         cw: *mut u32,
@@ -71,9 +73,22 @@ unsafe extern "C" {
     ) -> i32;
 }
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-/// JPEG in the PNG slot is a Rexling extension for streamed video and windows, where lossless
-/// frames are too large to send. Senders must opt in; other terminals reject such data.
-fn decode_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+/// Returns whether every RGBA pixel has alpha == 255 without short-circuiting so LLVM vectorizes cleanly.
+fn is_opaque_rgba(rgba: &[u8]) -> bool {
+    let mut acc = 0xffu8;
+    for p in rgba.chunks_exact(4) {
+        acc &= p[3];
+    }
+    acc == 255
+}
+fn prepare_jpeg(
+    bytes: &[u8],
+) -> Option<(
+    zune_jpeg::JpegDecoder<zune_jpeg::zune_core::bytestream::ZCursor<&[u8]>>,
+    u32,
+    u32,
+    usize,
+)> {
     use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     let options = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
@@ -83,20 +98,13 @@ fn decode_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let (w, h) = (u32::from(info.width), u32::from(info.height));
-    if w == 0 || h == 0 || (w as usize) * (h as usize) * 4 > 16 * 1024 * 1024 {
+    let out_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if w == 0 || h == 0 || out_len > 16 * 1024 * 1024 || decoder.output_buffer_size() != Some(out_len) {
         return None;
     }
-    let pixels = decoder.decode().ok()?;
-    (pixels.len() == (w as usize) * (h as usize) * 4).then_some((w, h, pixels))
+    Some((decoder, w, h, out_len))
 }
-fn decode_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        decode_jpeg(bytes)
-    } else {
-        decode_png(bytes)
-    }
-}
-fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+fn prepare_png(bytes: &[u8]) -> Option<(png::Reader<std::io::Cursor<&[u8]>>, u32, u32, usize, usize)> {
     let mut decoder = png::Decoder::new_with_limits(
         std::io::Cursor::new(bytes),
         png::Limits {
@@ -104,7 +112,7 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         },
     );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
+    let reader = decoder.read_info().ok()?;
     let info = reader.info();
     let (w, h) = (info.width, info.height);
     let output = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
@@ -115,27 +123,61 @@ fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     if size > 16 * 1024 * 1024 {
         return None;
     }
+    Some((reader, w, h, output, size))
+}
+fn png_format(color: png::ColorType) -> Option<u32> {
+    match color {
+        png::ColorType::Rgba => Some(1),
+        png::ColorType::Rgb => Some(0),
+        png::ColorType::GrayscaleAlpha => Some(3),
+        png::ColorType::Grayscale => Some(4),
+        _ => None,
+    }
+}
+/// JPEG in the PNG slot is a Rexling extension for streamed video and windows, where lossless
+/// frames are too large to send. Senders must opt in; other terminals reject such data.
+#[cfg(test)]
+fn decode_jpeg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let (mut decoder, w, h, out_len) = prepare_jpeg(bytes)?;
+    let pixels = decoder.decode().ok()?;
+    (pixels.len() == out_len).then_some((w, h, pixels))
+}
+#[cfg(test)]
+fn decode_image(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        decode_jpeg(bytes)
+    } else {
+        decode_png(bytes)
+    }
+}
+#[cfg(test)]
+fn decode_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let (mut reader, w, h, output, size) = prepare_png(bytes)?;
     let mut pixels = vec![0; size];
     let info = reader.next_frame(&mut pixels).ok()?;
     pixels.truncate(info.buffer_size());
-    let rgba = rgba(
-        &pixels,
-        match info.color_type {
-            png::ColorType::Rgba => 1,
-            png::ColorType::Rgb => 0,
-            png::ColorType::GrayscaleAlpha => 3,
-            png::ColorType::Grayscale => 4,
-            _ => return None,
-        },
-        w,
-        h,
-    )?;
+    if info.color_type == png::ColorType::Rgba && pixels.len() == output {
+        return Some((w, h, pixels));
+    }
+    let (rgba, _) = rgba(&pixels, png_format(info.color_type)?, w, h)?;
     Some((w, h, rgba))
 }
-fn rgba(bytes: &[u8], format: u32, width: u32, height: u32) -> Option<Vec<u8>> {
+fn expand_to_rgba(
+    bytes: &[u8],
+    format: u32,
+    width: u32,
+    height: u32,
+    out: &mut [u8],
+) -> Option<bool> {
     let count = (width as usize).checked_mul(height as usize)?;
     let size = count.checked_mul(4)?;
-    if width == 0 || height == 0 || width > 8192 || height > 8192 || size > MAX_BYTES {
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || size > MAX_BYTES
+        || out.len() != size
+    {
         return None;
     }
     let channels = match format {
@@ -148,20 +190,119 @@ fn rgba(bytes: &[u8], format: u32, width: u32, height: u32) -> Option<Vec<u8>> {
     if bytes.len() != count.checked_mul(channels)? {
         return None;
     }
-    if format == 1 {
-        return Some(bytes.to_vec());
+    match format {
+        0 => {
+            for (src, dst) in bytes.chunks_exact(3).zip(out.chunks_exact_mut(4)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+            Some(true)
+        }
+        1 => {
+            out.copy_from_slice(bytes);
+            Some(is_opaque_rgba(bytes))
+        }
+        3 => {
+            let mut acc = 0xffu8;
+            for (src, dst) in bytes.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
+                dst[0] = src[0];
+                dst[1] = src[0];
+                dst[2] = src[0];
+                dst[3] = src[1];
+                acc &= src[1];
+            }
+            Some(acc == 255)
+        }
+        4 => {
+            for (src, dst) in bytes.iter().zip(out.chunks_exact_mut(4)) {
+                dst[0] = *src;
+                dst[1] = *src;
+                dst[2] = *src;
+                dst[3] = 255;
+            }
+            Some(true)
+        }
+        _ => None,
     }
-    let mut out = Vec::with_capacity(size);
-    for p in bytes.chunks_exact(channels) {
-        match format {
-            0 => out.extend_from_slice(&[p[0], p[1], p[2], 255]),
-            1 => out.extend_from_slice(p),
-            3 => out.extend_from_slice(&[p[0], p[0], p[0], p[1]]),
-            4 => out.extend_from_slice(&[p[0], p[0], p[0], 255]),
-            _ => unreachable!(),
+}
+fn rgba(bytes: &[u8], format: u32, width: u32, height: u32) -> Option<(Vec<u8>, bool)> {
+    let count = (width as usize).checked_mul(height as usize)?;
+    let size = count.checked_mul(4)?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || size > MAX_BYTES {
+        return None;
+    }
+    if format == 1 {
+        if bytes.len() != size {
+            return None;
+        }
+        return Some((bytes.to_vec(), is_opaque_rgba(bytes)));
+    }
+    let mut out = vec![0; size];
+    let opaque = expand_to_rgba(bytes, format, width, height, &mut out)?;
+    Some((out, opaque))
+}
+fn decode_into_allocator(allocator: *const c_void, bytes: &[u8]) -> Option<Decoded> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        let (mut decoder, width, height, out_len) = prepare_jpeg(bytes)?;
+        let buffer = unsafe { rp_graphics_alloc(allocator, out_len) };
+        if buffer.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(buffer, out_len) };
+        if decoder.decode_into(slice).is_err() {
+            unsafe { rp_graphics_free(allocator, buffer, out_len) };
+            return None;
+        }
+        return Some(Decoded {
+            width,
+            height,
+            data: buffer,
+            len: out_len,
+        });
+    }
+    let (mut reader, width, height, output, size) = prepare_png(bytes)?;
+    if reader.output_color_type().0 == png::ColorType::Rgba && size == output {
+        let buffer = unsafe { rp_graphics_alloc(allocator, output) };
+        if buffer.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts_mut(buffer, output) };
+        match reader.next_frame(slice) {
+            Ok(frame) if frame.buffer_size() == output && frame.color_type == png::ColorType::Rgba => {
+                return Some(Decoded {
+                    width,
+                    height,
+                    data: buffer,
+                    len: output,
+                });
+            }
+            _ => {
+                unsafe { rp_graphics_free(allocator, buffer, output) };
+                return None;
+            }
         }
     }
-    Some(out)
+    let mut pixels = vec![0; size];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    pixels.truncate(frame.buffer_size());
+    let format = png_format(frame.color_type)?;
+    let buffer = unsafe { rp_graphics_alloc(allocator, output) };
+    if buffer.is_null() {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts_mut(buffer, output) };
+    if expand_to_rgba(&pixels, format, width, height, slice).is_none() {
+        unsafe { rp_graphics_free(allocator, buffer, output) };
+        return None;
+    }
+    Some(Decoded {
+        width,
+        height,
+        data: buffer,
+        len: output,
+    })
 }
 pub(crate) fn init() -> Result<()> {
     unsafe extern "C" fn decode(
@@ -175,23 +316,13 @@ pub(crate) fn init() -> Result<()> {
             if data.is_null() || out.is_null() || len > 16 * 1024 * 1024 {
                 return false;
             }
-            let Some((width, height, pixels)) =
-                decode_image(unsafe { std::slice::from_raw_parts(data, len) })
+            let Some(decoded) =
+                decode_into_allocator(allocator, unsafe { std::slice::from_raw_parts(data, len) })
             else {
                 return false;
             };
-            let buffer = unsafe { rp_graphics_alloc(allocator, pixels.len()) };
-            if buffer.is_null() {
-                return false;
-            }
             unsafe {
-                std::ptr::copy_nonoverlapping(pixels.as_ptr(), buffer, pixels.len());
-                *out = Decoded {
-                    width,
-                    height,
-                    data: buffer,
-                    len: pixels.len(),
-                };
+                *out = decoded;
             }
             true
         })
@@ -238,7 +369,7 @@ impl Images {
             }
             let key = (r.id, r.generation);
             if !this.cache.contains_key(&key) {
-                let Some(rgba) = rgba(
+                let Some((rgba, opaque)) = rgba(
                     unsafe { std::slice::from_raw_parts(data, len) },
                     r.format,
                     r.width,
@@ -253,6 +384,7 @@ impl Images {
                         generation: r.generation,
                         width: r.width,
                         height: r.height,
+                        opaque,
                         rgba: rgba.into(),
                     }),
                 );
@@ -315,6 +447,48 @@ mod tests {
         assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] > 180 && p[1] < 60 && p[2] < 70 && p[3] == 255));
         assert!(decode_image(&[0xff, 0xd8, 0xff, 0, 1, 2, 3]).is_none());
         assert!(decode_image(&jpeg[..40]).is_none());
+    }
+    #[test]
+    fn opaque_flag_tracks_rgb_jpeg_and_png_alpha_accuracy() {
+        let mut terminal = Terminal::new(10, 5).unwrap();
+        // RGB24 inline (f=24) -> opaque
+        let rgb_payload = base64::engine::general_purpose::STANDARD.encode([255u8, 0, 0, 0, 255, 0]);
+        terminal.write(format!("\x1b_Ga=T,f=24,s=2,v=1,i=1,q=2;{rgb_payload}\x1b\\").as_bytes()).unwrap();
+        // JPEG via decode callback -> opaque
+        terminal.write(format!("\x1b_Ga=T,f=100,i=2,c=2,r=1,q=2;{JPEG}\x1b\\").as_bytes()).unwrap();
+        // Translucent RGBA (f=32) -> not opaque
+        let alpha_payload = base64::engine::general_purpose::STANDARD.encode([255u8, 0, 0, 255, 0, 0, 255, 128]);
+        terminal.write(format!("\x1b_Ga=T,f=32,s=2,v=1,i=3,q=2;{alpha_payload}\x1b\\").as_bytes()).unwrap();
+        // Opaque RGBA PNG (f=100) and RGB PNG (f=100) -> opaque
+        let mut opaque_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut opaque_png, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[10, 20, 30, 255, 40, 50, 60, 255]).unwrap();
+        }
+        let mut rgb_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut rgb_png, 2, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&[11, 22, 33, 44, 55, 66]).unwrap();
+        }
+        let opq_b64 = base64::engine::general_purpose::STANDARD.encode(&opaque_png);
+        let rgb_png_b64 = base64::engine::general_purpose::STANDARD.encode(&rgb_png);
+        terminal.write(format!("\x1b_Ga=T,f=100,i=4,q=2;{opq_b64}\x1b\\\x1b_Ga=T,f=100,i=5,q=2;{rgb_png_b64}\x1b\\").as_bytes()).unwrap();
+        // Damaged JPEG via Ghostty callback is refused cleanly alongside valid images.
+        let bad_jpeg = base64::engine::general_purpose::STANDARD.encode([0xffu8, 0xd8, 0xff, 0, 1, 2]);
+        terminal.write(format!("\x1b_Ga=T,f=100,i=6,q=2;{bad_jpeg}\x1b\\").as_bytes()).unwrap();
+        let frame = terminal.frame().unwrap();
+        let by_id = |id: u32| frame.images.iter().find(|p| p.image.id == id).unwrap().image.clone();
+        assert!(by_id(1).opaque);
+        assert!(by_id(2).opaque);
+        assert!(!by_id(3).opaque);
+        assert!(by_id(4).opaque);
+        assert!(by_id(5).opaque);
+        assert_eq!(&*by_id(5).rgba, &[11, 22, 33, 255, 44, 55, 66, 255]);
+        assert!(frame.images.iter().all(|p| p.image.id != 6));
     }
     use base64::Engine;
     fn image(terminal: &mut Terminal, id: u32, pixels: &[u8], png: bool) {

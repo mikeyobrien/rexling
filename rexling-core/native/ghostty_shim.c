@@ -5,7 +5,8 @@
 
 typedef void (*ApcFn)(void *, uint8_t, const uint8_t *, size_t);
 typedef void (*CellFn)(void *, uint16_t, uint16_t, const uint32_t *, size_t,
-                       const uint8_t *, const uint8_t *, uint32_t, uint8_t, const uint8_t *, size_t);
+                       const uint8_t *, const uint8_t *, uint32_t, uint8_t, const uint8_t *, size_t,
+                       uint8_t, uint32_t);
 typedef struct {
   uint16_t columns, rows, cursor_x, cursor_y;
   uint8_t cursor_visible, foreground[3], background[3];
@@ -99,6 +100,9 @@ int rp_graphics_init(GhosttySysDecodePngFn decode) {
 }
 uint8_t *rp_graphics_alloc(const GhosttyAllocator *allocator,size_t len) {
   return ghostty_alloc(allocator,len);
+}
+void rp_graphics_free(const GhosttyAllocator *allocator,uint8_t *ptr,size_t len) {
+  if(ptr) ghostty_free(allocator,ptr,len);
 }
 static int configure(RpTerminal *t) {
   size_t limit = 65536;
@@ -562,7 +566,18 @@ int rp_frame(RpTerminal *t, RpFrame *frame, CellFn callback, void *userdata) {
         if(uri_len>65536) {uri_len=0;r=0;}
         if(r!=0)goto done;
       }
-      callback(userdata,x++,y,graphemes,count,(const uint8_t *)&fg,(const uint8_t *)&bg,flags,width,uri,uri_len);
+      uint8_t underline_style=(uint8_t)GHOSTTY_STYLE_UNDERLINE(style);
+      uint32_t underline_color=0;
+      if(underline_style!=0) {
+        if(style.underline_color.tag==GHOSTTY_STYLE_COLOR_RGB) {
+          GhosttyColorRgb uc=style.underline_color.value.rgb;
+          underline_color=0xff000000u|((uint32_t)uc.r<<16)|((uint32_t)uc.g<<8)|(uint32_t)uc.b;
+        } else if(style.underline_color.tag==GHOSTTY_STYLE_COLOR_PALETTE) {
+          GhosttyColorRgb uc=colors.palette[style.underline_color.value.palette];
+          underline_color=0xff000000u|((uint32_t)uc.r<<16)|((uint32_t)uc.g<<8)|(uint32_t)uc.b;
+        }
+      }
+      callback(userdata,x++,y,graphemes,count,(const uint8_t *)&fg,(const uint8_t *)&bg,flags,width,uri,uri_len,underline_style,underline_color);
     }
   }
 done:

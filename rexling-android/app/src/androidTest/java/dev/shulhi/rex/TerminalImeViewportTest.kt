@@ -15,10 +15,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -403,6 +405,76 @@ class TerminalImeViewportTest {
             assertEquals(automaticTop,terminalTop())
             assertEquals(count,sizes.size)
             assertEquals(0,wheelLines)
+        }
+    }
+
+    @Test fun floatingHeaderOverlapChangesKeepDimensionsStable() {
+        val dimensions=mutableListOf<Pair<Int,Int>>()
+        lateinit var view: TerminalView
+        var showOverlap by mutableStateOf(true)
+        var headerHeightDp by mutableStateOf(48.dp)
+        val liveHeader=intArrayOf(0)
+        val overlap: ()->Int={if(showOverlap) liveHeader[0] else 0}
+        ui.setContent {MaterialTheme {
+            Column(Modifier.width(360.dp).height(640.dp)) {
+                Box(Modifier.fillMaxWidth().height(headerHeightDp).layout {measurable,constraints->
+                    val placeable=measurable.measure(constraints)
+                    liveHeader[0]=placeable.height
+                    layout(placeable.width,placeable.height) {placeable.placeRelative(0,0)}
+                })
+                Box(Modifier.weight(1f).fillMaxWidth().underHeader(overlap)) {
+                    AndroidView(factory={TerminalView(it).apply {
+                        view=this
+                        peekTopPx=overlap
+                        setTerminalPaddingDp(12,8,6)
+                        attach(this,dimensions)
+                    }},modifier=Modifier.fillMaxSize())
+                }
+            }
+        }}
+        ui.waitForIdle()
+        val initial=ui.runOnIdle {assertEquals(1,dimensions.size);dimensions.first() to view.height}
+        for((enabled,height) in listOf(false to 48.dp,true to 48.dp,true to 72.dp,true to 48.dp,false to 72.dp)) {
+            ui.runOnIdle {showOverlap=enabled;headerHeightDp=height}
+            ui.waitForIdle()
+            ui.runOnIdle {assertEquals("Header overlap change ($enabled, $height) must not change grid dims: $dimensions",1,dimensions.size);assertEquals(initial.first,dimensions.first())}
+        }
+        assertTrue(initial.second>0)
+    }
+
+    @Test fun keyboardRevealedAndKeyboardChromeKeepTerminalSizeAndColumnsStable() {
+        val dimensions=mutableListOf<Pair<Int,Int>>()
+        lateinit var view: TerminalView
+        var imeBottom by mutableIntStateOf(0)
+        var toolbarHeightDp by mutableStateOf(46.dp)
+        val toolbarHeight=intArrayOf(0)
+        var focus by mutableStateOf<TerminalKeyboardFocus?>(null)
+        ui.setContent {MaterialTheme {
+            val density=LocalDensity.current
+            val nav=WindowInsets(bottom=24)
+            val ime=WindowInsets(bottom=imeBottom)
+            val imeExtra=with(density) {(imeBottom-24).coerceAtLeast(0).toDp()}
+            Column(Modifier.width(360.dp).height(640.dp-imeExtra)) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    AndroidView(factory={TerminalView(it).apply {
+                        view=this
+                        setTerminalPaddingDp(12,8,6)
+                        attach(this,dimensions)
+                        onKeyboardFocus={focus=it}
+                    }},modifier=Modifier.fillMaxSize().terminalImeViewport(ime,nav,keyboardChrome={toolbarHeight[0]}) {focus},update={focus=it.keyboardFocus})
+                }
+                Spacer(Modifier.fillMaxWidth().keyboardRevealed(ime,nav) {toolbarHeight[0]=it}.height(toolbarHeightDp))
+            }
+        }}
+        ui.waitForIdle()
+        val initialHeight=ui.runOnIdle {assertEquals(1,dimensions.size);view.height}
+        for((bottom,bar) in listOf(24 to 46.dp,80 to 46.dp,160 to 46.dp,300 to 46.dp,300 to 130.dp,300 to 46.dp,120 to 46.dp,24 to 46.dp)) {
+            ui.runOnIdle {imeBottom=bottom;toolbarHeightDp=bar}
+            ui.waitForIdle()
+            ui.runOnIdle {
+                assertEquals("IME ($bottom) and toolbar ($bar) must preserve terminal height",initialHeight,view.height)
+                assertEquals("IME ($bottom) and toolbar ($bar) must not trigger resize callbacks: $dimensions",1,dimensions.size)
+            }
         }
     }
 

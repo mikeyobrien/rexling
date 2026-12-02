@@ -35,6 +35,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -220,7 +221,13 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
     DisposableEffect(client) {onDispose {model.setVisibleActivityPanes(null)}}
     val keyboardDensity=LocalDensity.current
     val keyboardInsets=WindowInsets.ime
-    val keyboardVisible by remember(keyboardInsets,keyboardDensity) {derivedStateOf {keyboardInsets.getBottom(keyboardDensity)>0}}
+    val navInsets=WindowInsets.navigationBars
+    val keyboardVisible by remember(keyboardInsets,navInsets,keyboardDensity) {
+        derivedStateOf {keyboardInsets.getBottom(keyboardDensity)>navInsets.getBottom(keyboardDensity)}
+    }
+    val toolbarHeight=remember(keyboardDensity) {
+        intArrayOf(with(keyboardDensity) {1.dp.roundToPx()+45.dp.roundToPx()})
+    }
     val tabWidth=currentTabWidth()
     val fontSize=model.fontSizes.getValue(tabWidth.first)
     val unfoldedFullScreen=isUnfoldedFullScreen()
@@ -252,6 +259,7 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
     // Same enabling as the former tab bar: tabs and panes switch only once navigation settles.
     val tabsReady=state.connected && !state.creating && !changingSession
     val chromeVisible=state.connected || state.phase=="preview" || client.hasScreen
+    val currentKeyboardChrome: ()->Int={if(chromeVisible) toolbarHeight[0] else 0}
     val controlled=state.controlled && ready && client.hasScreen
     fun currentCommandTarget() = TerminalCommandTarget.capture(client.state.value,client.navigationRequest.pending)
     val commandsAvailable=TerminalCommandTarget.capture(state,navigation.pending)!=null
@@ -319,6 +327,9 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
     var listHidden by rememberSaveable {mutableStateOf(false)}
     var headerTop by remember {mutableFloatStateOf(0f)}
     var headerHeight by remember {mutableIntStateOf(0)}
+    val liveHeaderHeight=remember {intArrayOf(0)}
+    val useHeaderOverlap=tiles==null && !showServer && !(state.error.isNotBlank() && state.phase !in listOf("connecting","reconnecting"))
+    val currentHeaderOverlap: ()->Int={if(useHeaderOverlap) liveHeaderHeight[0] else 0}
     val latestTabs by rememberUpdatedState(tabEntries)
     val titleHold=remember(client) {object: TitleHold {
         override fun start(y: Float)=tabHold.start(y)
@@ -373,7 +384,7 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
     // One model for the switcher card and the wide list: what they show, and what each row can do.
     val sessionActivity=remember(model.activitySources) {ActivityBadgePolicy.sessions(model.activitySources)}
     val switcher=SwitcherModel(model.activeServer.label,
-        sessionStrip.firstOrNull {it.id==currentSessionKey}?.label.orEmpty().removeSuffix(" · ${model.activeServer.label}"),
+        sessionStrip.firstOrNull {it.id==currentSessionKey}?.label.orEmpty().removePrefix("${model.activeServer.label} · "),
         tabEntries,window?.id.orEmpty(),chosen,
         model.sessionTargets.map {target->
             val activity=sessionActivity[target.key];val here=target.key==currentSessionKey
@@ -390,7 +401,7 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
         floatPane={tab,id->client.editTerminal(displayedSession,tab,id,"float_pane")},
         dockPane={tab,id,anchor,split->client.editTerminal(displayedSession,tab,id,"dock_pane",anchor=anchor,split=split)},
         openSession={picker="";tick();model.selectSessionTarget(it)},newSession={picker="";newSession=true},refreshSessions={client.refresh();model.refreshSessionDetails()},
-        closeSession=model::closeSession,renameSession=model::renameSession)
+        closeSession=model::closeSession,renameSession=model::renameSession,serverIcon=model.activeServer.icon)
     LaunchedEffect(palette) { model.updateTerminalTheme(palette) }
     LaunchedEffect(state.connected,state.selectedSession,state.selectedBlock,state.windows,navigation.pending) {
         client.openPreferredTerminal();client.rememberCurrentTerminal()
@@ -439,7 +450,13 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
         Column(Modifier.fillMaxSize().then(if(wide && chromeVisible) Modifier.padding(start=4.dp,end=8.dp,bottom=8.dp)
             .clip(WideCardShape).background(MaterialTheme.colorScheme.surface) else Modifier)) {
             // The header floats: the terminal runs beneath it, and scrolled-off lines fade out behind it.
-            Box(Modifier.zIndex(1f).onGloballyPositioned {headerTop=it.positionInRoot().y;headerHeight=it.size.height}) {
+            Box(Modifier.zIndex(1f)
+                .layout {measurable,constraints->
+                    val placeable=measurable.measure(constraints)
+                    liveHeaderHeight[0]=placeable.height
+                    layout(placeable.width,placeable.height) {placeable.placeRelative(0,0)}
+                }
+                .onGloballyPositioned {headerTop=it.positionInRoot().y;headerHeight=it.size.height}) {
             SessionHeader(sessionStrip,currentSessionKey,state.connected,model.sessionTargets.isNotEmpty(),
                 blocks.map {state.programs[it.id] ?: ProgramIdentity.Loading},blocks.indexOfFirst {it.id==chosen}.coerceAtLeast(0),state.directories[displayedBlock].orEmpty(),{picker="sessions"},model::selectSessionTarget,model::jumpLastSession,
                 serverIcons=if(model.servers.size>1) model.sessionTargets.associate {it.key to it.server.icon}+(currentSessionKey to model.activeServer.icon) else emptyMap(),
@@ -498,9 +515,8 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
                     if(blocks.isNotEmpty()) {
                         // Anything shown between the header and the terminal keeps the terminal below it.
                         // Multi-pane layouts start cleanly beneath the header so pane borders and corner actions stay clear.
-                        val headerOverlap=if(tiles!=null || showServer ||
-                            (state.error.isNotBlank() && state.phase !in listOf("connecting","reconnecting"))) 0 else headerHeight
-                        Box(Modifier.weight(1f).fillMaxWidth().underHeader(headerOverlap).padding(bottom=3.dp).travelling(travel)
+                        val headerOverlap=if(useHeaderOverlap) headerHeight else 0
+                        Box(Modifier.weight(1f).fillMaxWidth().underHeader(currentHeaderOverlap).padding(bottom=3.dp).travelling(travel)
                             .onPlaced {floatingMotion.workspaceOrigin=it.positionInWindow()}) {
                         val onView: (TerminalView)->Unit={view->
                             terminalView=view
@@ -538,7 +554,7 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
                             client,displayedSession,window.id,tiles,chosen,liveBlock,controlled,state.programs,state.mirrorWaiting,
                             fontSize,onFocus={id,grid->client.selectBlock(id,grid,keepTiled=true)},
                             onView=onView,onImage=imageCommit,onPaste=::pasteClipboard,imeEnterSubmits=model.enterSubmits,
-                            keyboardChrome={0},
+                            keyboardChrome=currentKeyboardChrome,
                             extendsUnderNavigation=false,hazeState=terminalHaze,captureBackdrop=captureTerminal,
                             bottomPaddingDp=if(floating.isNotEmpty()) 28 else 6,
                             splits=window.splits,zoomed=window.zoomed,paneActionsEnabled=ready,
@@ -549,7 +565,7 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
                         )
                         else LiveTerminal(client,carouselBlocks,chosen,liveBlock,state.programs,controlled,fontSize,
                             client::type,client::scroll,client::wheel,client::takeControl,client::scrollToBottom,client::resize,::openPane,{picker="tabs"},onView,
-                            Modifier.fillMaxSize(),topOverlapPx=headerOverlap,onNewPane={client.createPane()},newPaneEnabled=ready && state.selectedSession.isNotBlank() && chosen.isNotBlank(),floatingDock=floating.isNotEmpty(),paneLayout=window?.layout.orEmpty(),titles=state.titles,directories=state.directories,hazeState=terminalHaze,captureBackdrop=captureTerminal,onImage=imageCommit,onPaste=::pasteClipboard,imeEnterSubmits=model.enterSubmits,tapOpensKeyboard=model.toolbarWithKeyboardOnly,
+                            Modifier.fillMaxSize(),topOverlapPx=headerOverlap,topOverlapPxProvider=currentHeaderOverlap,keyboardChrome=currentKeyboardChrome,onNewPane={client.createPane()},newPaneEnabled=ready && state.selectedSession.isNotBlank() && chosen.isNotBlank(),floatingDock=floating.isNotEmpty(),paneLayout=window?.layout.orEmpty(),titles=state.titles,directories=state.directories,hazeState=terminalHaze,captureBackdrop=captureTerminal,onImage=imageCommit,onPaste=::pasteClipboard,imeEnterSubmits=model.enterSubmits,tapOpensKeyboard=model.toolbarWithKeyboardOnly,
                             onShortcut=shortcutHandler,floatingMotion=floatingMotion)
 
                         // Paused input shows as a dimmed terminal; the header says why, so nothing covers the text.
@@ -565,15 +581,17 @@ private data class TerminalCloseTarget(val session: String,val id: String,val la
                         if(floating.isNotEmpty()) FloatingPaneDock(floating,activeFloating?.id,state.programs,state.titles,ready,
                             ::restoreFloating,{activeFloating?.let {minimizeFloating(it.id)}},Modifier.matchParentSize(),
                             directories=state.directories,hazeState=terminalHaze,onExpandedChange={floatingBackdrop=it},onDockBounds={floatingMotion.dockBounds=it},
-                            position=model.floatingDockPosition,onMove=model::moveFloatingDock,unread=activityBadges.panes,topOcclusion={headerOverlap})
+                            position=model.floatingDockPosition,onMove=model::moveFloatingDock,unread=activityBadges.panes,topOcclusion=currentHeaderOverlap)
                         }
                     } else Box(Modifier.weight(1f).fillMaxWidth().padding(24.dp),contentAlignment=Alignment.Center) {
                         if(state.connected) Text("Choose a session, or start a new one.",fontFamily=MonoUi,fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     // Tabs and Activity live in the header; the key toolbar appears with the keyboard.
-                    if(chromeVisible && keyboardVisible) {
-                        // The bar's corner is the key's corner plus the gap around it, so the two curves stay parallel.
-                        Column(Modifier.fillMaxWidth().riseWithKeyboard().clip(RoundedCornerShape(topStart=KeyRowCorner,topEnd=KeyRowCorner)).background(MaterialTheme.colorScheme.surface)) {
+                    if(chromeVisible) {
+                        // Measured before the weighted terminal in the same Column pass so keyboardCoverage cancels its height pixel-for-pixel.
+                        Column(Modifier.fillMaxWidth()
+                            .keyboardRevealed(WindowInsets.ime,WindowInsets.navigationBars) {toolbarHeight[0]=it}
+                            .clip(RoundedCornerShape(topStart=KeyRowCorner,topEnd=KeyRowCorner)).background(MaterialTheme.colorScheme.surface)) {
                             KeyboardBar(controlled,ready,client.controlModifier,client.altModifier,client.shiftModifier,keyboardVisible,
                                 client::toggleControl,client::toggleAlt,client::toggleShift,client::pressShift,client::releaseShift,{client.keyForTarget(it,keyTarget)},readable=state.connected,onControlShortcut={client.controlShortcut(it,keyTarget)},inputKey=keyTarget,shortcutGesture=model.shortcutGesture,arrowJoystickEnabled=model.arrowJoystickEnabled,onPaste={pasteClipboard()},onPrompt=if(client.hasSemanticPrompts && !changingSession) client::scrollPrompt else null,toolbarKeys=model.toolbarKeys,controlItems=model.controlItems,onCommands=if(commandsAvailable) ::openCommands else null) {
                                 if(!controlled) client.takeControl() else if(keyboardVisible) terminalView?.hideKeyboard() else terminalView?.keyboard()
@@ -822,11 +840,11 @@ private fun getClipboard(context: Context)=context.getSystemService(Context.CLIP
     programs: Map<String,ProgramIdentity>,controlled: Boolean,fontSize: Float,
     onInput: (String)->Unit,onScroll: (Int)->Unit,onWheel: (Int,Int,Int,Int,Int)->Unit,onActivate: (Boolean)->Unit,onBottom: ()->Unit,onDimensions: (Int,Int)->Unit,
     onSelect: (String)->Unit,onPanes: ()->Unit,onView: (TerminalView)->Unit,modifier: Modifier=Modifier,
-    onNewPane: (()->Unit)?=null,newPaneEnabled: Boolean=true,floatingDock: Boolean=false,paneLayout: List<PanePlacement> = emptyList(),titles: Map<String,String> = emptyMap(),directories: Map<String,String> = emptyMap(),hazeState: HazeState?=null,captureBackdrop: Boolean=false,onImage: (android.net.Uri,()->Unit)->Boolean={_,release->release();false},onPaste: ()->Boolean={false},onShortcut: (TerminalShortcut)->Boolean={false},imeEnterSubmits: Boolean=false,tapOpensKeyboard: Boolean=false,topOverlapPx: Int=0,floatingMotion: FloatingPaneMotion?=null) {
+    onNewPane: (()->Unit)?=null,newPaneEnabled: Boolean=true,floatingDock: Boolean=false,paneLayout: List<PanePlacement> = emptyList(),titles: Map<String,String> = emptyMap(),directories: Map<String,String> = emptyMap(),hazeState: HazeState?=null,captureBackdrop: Boolean=false,onImage: (android.net.Uri,()->Unit)->Boolean={_,release->release();false},onPaste: ()->Boolean={false},onShortcut: (TerminalShortcut)->Boolean={false},imeEnterSubmits: Boolean=false,tapOpensKeyboard: Boolean=false,keyboardChrome: ()->Int={0},topOverlapPx: Int=0,topOverlapPxProvider: (()->Int)?=null,floatingMotion: FloatingPaneMotion?=null) {
     val layout by client.displayLayout.collectAsState()
     val screen=client.screenForLayout(layout)
     TerminalCarousel(blocks,chosen,liveBlock,screen,{client.paneFrames[it]},programs,controlled,fontSize,
-        onInput,onScroll,onWheel,onActivate,onBottom,onDimensions,onSelect,onPanes,onView,modifier,client::bindTerminalView,onMouseClick=client::click,mouseTarget=client::keyTarget,onImage=onImage,onPaste=onPaste,imageTarget=client::imageInputTarget,bottomControlsInset=if(floatingDock) 56.dp else 0.dp,paneLayout=paneLayout,titles=titles,directories=directories,hazeState=hazeState,captureBackdrop=captureBackdrop,onNewPane=onNewPane,newPaneEnabled=newPaneEnabled,onShortcut=onShortcut,imeEnterSubmits=imeEnterSubmits,tapOpensKeyboard=tapOpensKeyboard,topOverlapPx=topOverlapPx,floatingMotion=floatingMotion)
+        onInput,onScroll,onWheel,onActivate,onBottom,onDimensions,onSelect,onPanes,onView,modifier,client::bindTerminalView,onMouseClick=client::click,mouseTarget=client::keyTarget,onImage=onImage,onPaste=onPaste,imageTarget=client::imageInputTarget,bottomControlsInset=if(floatingDock) 56.dp else 0.dp,paneLayout=paneLayout,titles=titles,directories=directories,hazeState=hazeState,captureBackdrop=captureBackdrop,keyboardChrome=keyboardChrome,onNewPane=onNewPane,newPaneEnabled=newPaneEnabled,onShortcut=onShortcut,imeEnterSubmits=imeEnterSubmits,tapOpensKeyboard=tapOpensKeyboard,topOverlapPx=topOverlapPx,topOverlapPxProvider=topOverlapPxProvider,floatingMotion=floatingMotion)
 }
 
 @Composable private fun BackgroundAlertsDialog(model: RexModel,hazeState: HazeState?=null,onClose: ()->Unit) {

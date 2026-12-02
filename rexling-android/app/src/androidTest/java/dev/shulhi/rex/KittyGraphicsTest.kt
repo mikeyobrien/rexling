@@ -113,4 +113,26 @@ class KittyGraphicsTest {
         val locked=java.nio.ByteBuffer.allocateDirect(4).put(byteArrayOf(0,0,-1,-128)).asReadOnlyBuffer();locked.position(0)
         assertEquals(native.getPixel(0,0),decodeTerminalImage(6,1,1,1,locked).bitmap!!.getPixel(0,0));assertEquals(-1,locked.get(2).toInt())
     }
+    @Test fun opaqueHintAndPooledBitmapsReuseBackingStorageSafely() {
+        val pool=createAndroidBitmapPool()
+        val opaqueBuf=java.nio.ByteBuffer.allocateDirect(16).put(byteArrayOf(
+            -1,0,0,-1, 0,-1,0,-1, 0,0,-1,-1, -1,-1,-1,-1
+        )).apply { position(0) }
+        val first=decodeTerminalImage(10,1,2,2,opaqueBuf,opaque=true,bitmapPool=pool)
+        val firstBmp=first.bitmap!!
+        assertFalse(firstBmp.hasAlpha())
+        assertEquals(Color.RED,firstBmp.getPixel(0,0))
+        // Retire and make eligible as undrawn (lastDrawnTick == 0L).
+        pool.retire(first,firstBmp,replacedByRev=2L)
+        pool.onFrameDrawn(2L)
+        val alphaBuf=java.nio.ByteBuffer.allocateDirect(16).put(byteArrayOf(
+            0,0,-1,-128, -1,0,0,-1, 0,0,0,0, -1,-1,-1,-1
+        )).apply { position(0) }
+        val second=decodeTerminalImage(10,2,2,2,alphaBuf,opaque=false,bitmapPool=pool)
+        assertSame(firstBmp,second.bitmap)
+        assertTrue(firstBmp.hasAlpha())
+        assertEquals(Color.RED,firstBmp.getPixel(1,0))
+        assertEquals(0,firstBmp.getPixel(0,1))
+        firstBmp.recycle()
+    }
 }

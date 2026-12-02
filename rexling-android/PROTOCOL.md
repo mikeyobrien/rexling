@@ -1329,3 +1329,33 @@ forwards the original click, with the existing target/ownership/grid guards.
 The input anchor never draws or blinks a cursor. Hidden positions are not used
 for other programs, including Neovim, or while viewing scrollback; existing
 viewport stabilization and keyboard/PTY sizing behavior are unchanged.
+
+## Kitty graphics transport and draw optimizations (RXT9)
+
+Private JNI packets now use `RXT9` while still decoding historical `RXT1`–`RXT8`.
+In each changed image asset record, a `u8 flags` byte precedes the `u32` byte
+length and raw RGBA payload (`bit 0` = opaque, meaning every pixel has alpha
+255; bits `1..7` are reserved and must be `0`).
+
+In `RXT9`, each changed row also appends a sparse styled-underline range table right
+after hyperlink ranges (`u16 count`, then sorted non-overlapping `[start: u16,
+end: u16, style: u8, color: u32]` records for `style` in `2..5` — double, curly,
+dotted, dashed — or `style == 1` with explicit SGR 58 `color != 0`; plain single
+foreground underlines still use attribute bit 6 with zero extra ranges).
+
+- Rust image decoding enables `zune-jpeg` platform SIMD (`neon`/`x86`), decodes
+  JPEG and RGBA PNG directly into Ghostty's `rp_graphics_alloc` buffer without
+  an intermediate `Vec<u8>` copy, and records opacity in `Image::opaque`.
+- `NativeBridge.readUpdateInto` encodes packets directly into the caller's
+  direct `ByteBuffer` without staging through a second native `Vec<u8>` unless
+  the buffer overflows, and `premultiplyPixels` scans/premultiplies in a single
+  pass.
+- `TerminalUpdates` skips `premultiplyPixels` and alpha scans when `opaque` is
+  set, skips `lines.flatten()` when a screen delta has zero changed rows and zero
+  shift, emits `TerminalUpdate.ScreenOnly` for metadata-free live screen
+  updates so `RexConnection` does not stall `pollJob` or rebuild UI chrome, and
+  retires replaced `Bitmap`s through a tear-free `BitmapPool` gated on
+  `onFrameDrawn` and two draw ticks.
+- `TerminalView` / `TerminalLinks.Index` cache row links across identical
+  `lines` references, skip empty rows, and reuse `RecordedRow` RenderNodes
+  whenever no layer-1 image placement requires split background/text passes.

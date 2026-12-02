@@ -55,6 +55,7 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
     newPaneEnabled: Boolean=true,
     /** Pixels of the terminal that lie under a floating header. */
     topOverlapPx: Int=0,
+    topOverlapPxProvider: (() -> Int)?=null,
     squareCorners: Boolean=false,extendsUnderNavigation: Boolean=false,
     navigationClearance: Dp=0.dp,bottomOverlayInset: Dp=0.dp,headerHeightSaved: ()->Int={0},headerOverlap: ()->Int={0},floatingMotion: FloatingPaneMotion?=null,swipeBackdrop: PaneSwipeBackdrop?=null) {
     val switchLayout=remember(paneLayout,blocks) {paneLayout.filter {p->blocks.any {it.id==p.id}}.sortedBy {it.layer}}
@@ -176,7 +177,7 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
                         Box(Modifier.fillMaxSize()) {
                             val shifted=remember {arrayOfNulls<TerminalView>(1)}
                             if(frame!=null) AndroidView(
-                                factory={TerminalView(it)},modifier=Modifier.fillMaxSize().terminalImeViewport(imeInsets,navigationInsets,keyboardChrome,
+                                factory={TerminalView(it).apply {peekTopPx=topOverlapPxProvider}},modifier=Modifier.fillMaxSize().terminalImeViewport(imeInsets,navigationInsets,keyboardChrome,
                                     extendsUnderNavigation,headerHeightSaved,headerOverlap,pan=keyboardPan,onPan={shifted[0]?.viewportShift=it}) {keyboardFocus}.clipToBounds(),
                                 update={view ->
                                     shifted[0]=view
@@ -189,6 +190,7 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
                                     view.keyboardPan=keyboardPan.takeIf {center && block.id==liveBlock}
                                     if(view.keyboardPan==null) keyboardPan.followCursor()
                                     view.onDimensions=if(center && block.id==liveBlock) onDimensions else {_,_->}
+                                    view.peekTopPx=topOverlapPxProvider
                                     // Room under the last row for the pane pill, so it never sits on the prompt.
                                     view.setTerminalPaddingDp(12,8,(if(blocks.size>1 && paneIndicator) 52 else if(bottomControlsInset>0.dp) 28 else 6)+navigationClearance.value.roundToInt(),topOverlapPx)
                                     view.palette=palette;view.textSp=fontSize

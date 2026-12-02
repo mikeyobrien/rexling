@@ -899,10 +899,17 @@ internal val activityButtonDiameter=41.dp
 /** A keycap in the keyboard's own shape, so the row reads as part of the keyboard below it. */
 internal val KeyCapShape=Kit.key
 /** Lets the terminal reach up [px] beneath the header drawn before it, without moving anything laid out after it. */
-internal fun Modifier.underHeader(px: Int): Modifier=if(px<=0) this else layout {measurable,constraints->
-    val grown=if(constraints.hasBoundedHeight) constraints.copy(minHeight=constraints.minHeight+px,maxHeight=constraints.maxHeight+px) else constraints
-    val placeable=measurable.measure(grown)
-    layout(placeable.width,(placeable.height-px).coerceAtLeast(0)) {placeable.place(0,-px)}
+internal fun Modifier.underHeader(px: Int): Modifier=underHeader {px}
+internal fun Modifier.underHeader(px: ()->Int): Modifier=layout {measurable,constraints->
+    val overlap=px().coerceAtLeast(0)
+    if(overlap<=0) {
+        val placeable=measurable.measure(constraints)
+        layout(placeable.width,placeable.height) {placeable.place(0,0)}
+    } else {
+        val grown=if(constraints.hasBoundedHeight) constraints.copy(minHeight=constraints.minHeight+overlap,maxHeight=constraints.maxHeight+overlap) else constraints
+        val placeable=measurable.measure(grown)
+        layout(placeable.width,(placeable.height-overlap).coerceAtLeast(0)) {placeable.place(0,-overlap)}
+    }
 }
 /** The key row's outer corner: a keycap's 7 plus the 7 or so of padding between it and the bar's edge. */
 internal val KeyRowCorner=14.dp

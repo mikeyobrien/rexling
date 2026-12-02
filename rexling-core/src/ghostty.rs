@@ -10,8 +10,9 @@ use std::{
 };
 
 type ApcFn = unsafe extern "C" fn(*mut c_void, u8, *const u8, usize);
-type CellFn =
-    unsafe extern "C" fn(*mut c_void, u16, u16, *const u32, usize, *const u8, *const u8, u32, u8, *const u8, usize);
+type CellFn = unsafe extern "C" fn(
+    *mut c_void, u16, u16, *const u32, usize, *const u8, *const u8, u32, u8, *const u8, usize, u8, u32,
+);
 #[repr(C)]
 #[derive(Default)]
 struct RawFrame {
@@ -102,6 +103,8 @@ pub struct Cell {
     pub attributes: u32,
     pub width: u8,
     pub hyperlink: Option<String>,
+    pub underline_style: u8,
+    pub underline_color: u32,
 }
 #[derive(Debug)]
 pub struct Frame {
@@ -392,6 +395,8 @@ impl Terminal {
             width: u8,
             uri: *const u8,
             uri_len: usize,
+            underline_style: u8,
+            underline_color: u32,
         ) {
             let points = if len == 0 {
                 &[]
@@ -417,6 +422,8 @@ impl Terminal {
                     attributes,
                     width,
                     hyperlink: if uri_len==0 {None} else {Some(String::from_utf8_lossy(std::slice::from_raw_parts(uri,uri_len)).into_owned())},
+                    underline_style,
+                    underline_color,
                 });
             }
         }
@@ -1113,6 +1120,28 @@ mod tests {
         assert_eq!(flags(3)&(1<<28),0);
         let (mut restored,_)=Terminal::decode(&terminal.encode().unwrap()).unwrap();
         assert_eq!(frame.cells,restored.frame().unwrap().cells);
+    }
+
+    #[test]
+    fn styled_and_colored_underlines_preserve_sgr_modes_and_palette_or_rgb_colors() {
+        let mut terminal = Terminal::new(20, 4).unwrap();
+        // SGR 4:3 curly + 58:2::255:80:40 RGB color, then SGR 4:2 double + 58:5:9 palette color, then dotted/dashed.
+        terminal
+            .write(b"\x1b[4:3;58:2::255:80:40mAB\x1b[4:2;58:5:9mC\x1b[4:4;59mD\x1b[4:5mE\x1b[0m")
+            .unwrap();
+        let frame = terminal.frame().unwrap();
+        let at = |col: u16| frame.cells.iter().find(|c| c.y == 0 && c.x == col).unwrap();
+        assert_eq!(at(0).underline_style, 3);
+        assert_eq!(at(0).underline_color, 0xffff5028);
+        assert_eq!(at(1).underline_style, 3);
+        assert_eq!(at(1).underline_color, 0xffff5028);
+        assert_eq!(at(2).underline_style, 2);
+        assert_ne!(at(2).underline_color, 0);
+        assert_eq!(at(2).underline_color & 0xff000000, 0xff000000);
+        assert_eq!(at(3).underline_style, 4);
+        assert_eq!(at(3).underline_color, 0);
+        assert_eq!(at(4).underline_style, 5);
+        assert_eq!(at(4).underline_color, 0);
     }
 
 }

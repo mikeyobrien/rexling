@@ -45,4 +45,27 @@ class TerminalImePanTest {
         assertEquals(400,pan.position(TerminalKeyboardFocus(880f,901f,1000f),500,400))
         assertEquals(0,pan.position(null,900,0))
     }
+
+    @Test fun keyboardCoverageCancelsRevealedToolbarHeightAcrossImeFrames() {
+        val density=androidx.compose.ui.unit.Density(2f)
+        val nav=androidx.compose.foundation.layout.WindowInsets(bottom=48)
+        var chrome=92
+        val totalHeight=1800
+        for(imeBottom in listOf(48,80,140,320,640,640,220,48)) {
+            val ime=androidx.compose.foundation.layout.WindowInsets(bottom=imeBottom)
+            val keyboardCover=(imeBottom-48).coerceAtLeast(0)
+            val shownChrome=minOf(chrome,keyboardCover)
+            val visibleSpace=totalHeight-keyboardCover-shownChrome
+            val coverage=with(density) {keyboardCoverage(ime,nav,{chrome})}
+            assertEquals(totalHeight,visibleSpace+coverage)
+        }
+        // Expanding extra keys while open keeps visibleSpace + coverage unchanged.
+        val openIme=androidx.compose.foundation.layout.WindowInsets(bottom=640)
+        for(nextChrome in listOf(92,260,92)) {
+            chrome=nextChrome
+            val visibleSpace=totalHeight-(640-48)-minOf(chrome,640-48)
+            val coverage=with(density) {keyboardCoverage(openIme,nav,{chrome})}
+            assertEquals(totalHeight,visibleSpace+coverage)
+        }
+    }
 }
