@@ -10,7 +10,7 @@ internal enum class ToolbarEnterAction(val label: String, val icon: ChromeIcon) 
             if (!enabled || program == null || program.pending) return ENTER
             val supported = when (program.kind) {
                 ProgramKind.CLAUDE, ProgramKind.CODEX -> true
-                ProgramKind.TERMINAL -> program.executable == "pi" || program.executable == "opencode"
+                ProgramKind.TERMINAL -> program.executable == "pi" || program.executable == "opencode" || program.executable == "hermes"
                 else -> false
             }
             if (!supported) return ENTER

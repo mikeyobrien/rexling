@@ -5,7 +5,7 @@ import org.junit.Test
 
 class ToolbarLayoutTest {
     @Test fun complementaryEnterIsOptInAndRequiresAKnownSupportedProgram() {
-        for (name in listOf("claude", "codex", "opencode", "pi")) {
+        for (name in listOf("claude", "codex", "hermes", "opencode", "pi")) {
             val program = ProgramIdentity.resolve(listOf(name))
             assertEquals(ToolbarEnterAction.ENTER, ToolbarEnterAction.resolve(false, true, program))
             assertEquals(ToolbarEnterAction.NEWLINE, ToolbarEnterAction.resolve(true, true, program))
