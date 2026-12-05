@@ -68,4 +68,25 @@ class TerminalImePanTest {
             assertEquals(totalHeight,visibleSpace+coverage)
         }
     }
+
+    @Test fun pictureTapFocusPansLowerInputsAndPinsTopUrlBarBelowHeader() {
+        val pan=TerminalImePanState()
+        // Lower-half web form input at tapY=700 in a 1000px view, covered by 500px keyboard.
+        val lower=pictureTapKeyboardFocus(tapY=700f,insetTop=50f,insetBottom=0f,viewHeight=1000,cellHeight=20f)
+        assertEquals(660f,lower.top,0f)
+        assertEquals(760f,lower.cursorBottom,0f)
+        assertEquals(260,pan.position(lower,visibleHeight=500,covered=500,topOcclusion=40))
+
+        // Top URL bar tap stays pinned right under the header instead of panning off-screen.
+        val topBar=pictureTapKeyboardFocus(tapY=60f,insetTop=50f,insetBottom=0f,viewHeight=1000,cellHeight=20f)
+        assertEquals(50f,topBar.top,0f)
+        assertEquals(120f,topBar.cursorBottom,0f)
+        assertEquals(-40,pan.position(topBar,visibleHeight=500,covered=500,topOcclusion=40))
+
+        // Tapping another lower field while keyboard stays open scrolls it back into view.
+        pan.followCursor()
+        assertEquals(260,pan.position(lower,visibleHeight=500,covered=500,topOcclusion=40))
+        val deeper=pictureTapKeyboardFocus(tapY=860f,insetTop=50f,insetBottom=0f,viewHeight=1000,cellHeight=20f)
+        assertEquals(420,pan.position(deeper,visibleHeight=500,covered=500,topOcclusion=40))
+    }
 }

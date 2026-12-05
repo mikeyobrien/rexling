@@ -113,7 +113,14 @@ internal class RexConnection(application: Application, private val scope: Corout
                     KeystrokeLatency.revisionOf(frame.token)?.let(keystrokes::presented)
                 }}
                 mutableTerminal.value=frame.screen
-                mutableDisplayLayout.value=TerminalDisplayLayout(frame.target,true,frame.screen.columns,frame.screen.rows,frame.screen.scroll.below>0)
+                mutableDisplayLayout.value=TerminalDisplayLayout(
+                    frame.target,
+                    true,
+                    frame.screen.columns,
+                    frame.screen.rows,
+                    frame.screen.scroll.below>0,
+                    frame.screen.mouseTracking && frame.screen.scroll.below==0L && frame.screen.images.isNotEmpty(),
+                )
             } finally {android.os.Trace.endSection()}
         }
     }}

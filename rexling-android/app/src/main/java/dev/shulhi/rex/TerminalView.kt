@@ -107,9 +107,13 @@ class TerminalView(context: Context) : View(context) {
     var onMouseClick: (Int,Int,Int,Int) -> Unit = {_,_,_,_->}
     /** A pointer event on a picture: phase (click, press, move, release), button (1 left, 2 right), pixel from the grid corner, cell size. */
     var onPointer: (String,Int,Float,Float,Int,Int) -> Unit = {_,_,_,_,_,_->}
+    internal var onPinchZoom: ((Int) -> Unit)? = null
+    internal var lastPictureTapY: Float? = null
     // A long press on a picture holds the pointer: moving drags with the left button, lifting in place right-clicks.
     private var pointerHeld=false
     private var pointerDragging=false
+    private var pinching=false
+    private var pinchSpan=0f
     /** Hardware-keyboard navigation; consumed, not passed on, even when nothing acts on it. */
     internal var onShortcut: (TerminalShortcut) -> Boolean = {false}
     internal var onFrameDrawn: ((String)->Unit)?=null
@@ -125,7 +129,10 @@ class TerminalView(context: Context) : View(context) {
     var onPaneSwipe: (Int) -> Unit = {}
     /** Cell size in pixels, reported so pictures can be sent at this screen's resolution. */
     var onCellPixels: (Int,Int)->Unit = {_,_->}
-        set(value) {field=value;value(desiredCellWidth.roundToInt(),desiredCellHeight.roundToInt())}
+        set(value) {
+            field=value
+            if(desiredCellWidth>0f && desiredCellHeight>0f) value(desiredCellWidth.roundToInt(),desiredCellHeight.roundToInt())
+        }
     var onDimensions: (Int, Int) -> Unit = { _, _ -> }
         set(value) {val changed=field!=value;field=value;if(changed && width>0 && height>0) reportDimensions(force=true)}
     private var currentScreen: TerminalScreen?=null
@@ -139,6 +146,9 @@ class TerminalView(context: Context) : View(context) {
     internal val keyboardFocus: TerminalKeyboardFocus? get() {
         val frame=screen ?: return null
         if(frame.scroll.below>0) return null
+        if(frame.mouseTracking && frame.images.isNotEmpty() && lastPictureTapY!=null && height>0) {
+            return pictureTapKeyboardFocus(lastPictureTapY!!,insetTop,insetBottom,height,cellHeight)
+        }
         // Any program that hides its cursor but parks it at its input (pi, openclaw, Claude Code, Codex)
         // keeps that line above the keyboard. Typing into a hidden cursor stays limited to known programs.
         val row=(frame.cursorY ?: frame.cursorAnchorY.takeIf {frame.cursorAnchorX!=null})?.takeIf {it in 0 until frame.rows} ?: return null
@@ -154,7 +164,11 @@ class TerminalView(context: Context) : View(context) {
         if(currentScreen===value) return
         if(value!=null && value!=currentScreen) awake.activity()
         val resetCursor=currentScreen?.let {it.cursorX!=value?.cursorX || it.cursorY!=value?.cursorY || it.cursorStyle!=value?.cursorStyle || it.cursorBlinking!=value?.cursorBlinking || it.scroll.below!=value?.scroll?.below} ?: true
-        val columns=currentScreen?.columns;val rows=currentScreen?.rows;currentScreen=value;frameTraceToken=null
+        val columns=currentScreen?.columns;val rows=currentScreen?.rows
+        val hadAppScroll=currentScreen?.applicationScroll==true
+        currentScreen=value;frameTraceToken=null
+        if(value==null || !value.mouseTracking || value.images.isEmpty() || columns!=value.columns || rows!=value.rows) lastPictureTapY=null
+        if(hadAppScroll && value?.applicationScroll!=true) {scrollFling.abortAnimation();scrollPixels=0f}
         if(columns!=value?.columns || rows!=value?.rows) {scrollMotion.reset();configureRendering()}
         reportCursorViewport()
         if(resetCursor) refreshCursorBlink()
@@ -383,7 +397,7 @@ class TerminalView(context: Context) : View(context) {
         val next = max(1, floor(contentWidth / desiredCellWidth).toInt()) to max(1, floor(contentHeight / desiredCellHeight).toInt())
         if (width > 0 && height > 0 && (force || next != dimensions)) { dimensions = next; onDimensions(next.first, next.second) }
     }
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {scrollMotion.reset();clearSelection();syncPeek();configureRendering();reportDimensions();reportCursorViewport()}
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {lastPictureTapY=null;scrollMotion.reset();clearSelection();syncPeek();configureRendering();reportDimensions();reportCursorViewport()}
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         if (syncPeek()) {configureRendering();reportDimensions();reportCursorViewport();invalidate()}
@@ -769,11 +783,15 @@ class TerminalView(context: Context) : View(context) {
         if(frame.applicationScroll && frame.scroll.below==0L) {
             scrollMotion.reset()
             scrollPixels+=pixels
-            val lines=(scrollPixels/cellHeight).toInt()
-            if(lines!=0) {scrollPixels-=lines*cellHeight;sendWheel(lines,wheelCol,wheelRow)}
+            val raw=(scrollPixels/cellHeight).toInt()
+            if(raw!=0) {
+                lastPictureTapY=null
+                scrollPixels-=raw*cellHeight
+                sendWheel(raw.coerceIn(-12,12),wheelCol,wheelRow)
+            }
         } else {
             val lines=scrollMotion.drag(pixels,frame.scroll,cellHeight)
-            if(lines!=0) {scrollMotion.target?.let {scrollMetrics.requested(it-lines,it)};onScroll(lines)}
+            if(lines!=0) {lastPictureTapY=null;scrollMotion.target?.let {scrollMetrics.requested(it-lines,it)};onScroll(lines)}
             invalidate()
         }
     }
@@ -796,6 +814,7 @@ class TerminalView(context: Context) : View(context) {
     }
     override fun computeScroll() {
         if(scrollFling.computeScrollOffset()) {
+            if(screen==null) {scrollFling.abortAnimation();settleScroll();return}
             val y=scrollFling.currY;scrollByPixels((y-lastFlingY).toFloat());lastFlingY=y
             postInvalidateOnAnimation()
             if(scrollFling.isFinished) settleScroll()
@@ -806,7 +825,7 @@ class TerminalView(context: Context) : View(context) {
         scrollMetrics.flingFinished();scrollMetrics.end()
         if(scrollMotion.remainder!=0f || scrollPixels!=0f) {scrollPixels=0f;scrollMotion.settle();invalidate()}
     }
-    override fun onDetachedFromWindow() {pointerPress=null;mouseTouch=false;removeCallbacks(cursorTick);awake.detach();clearRows();clearSelection();scrollFling.abortAnimation();touchVelocity?.recycle();touchVelocity=null;super.onDetachedFromWindow()}
+    override fun onDetachedFromWindow() {lastPictureTapY=null;pinching=false;pinchSpan=0f;pointerPress=null;mouseTouch=false;removeCallbacks(cursorTick);awake.detach();clearRows();clearSelection();scrollFling.abortAnimation();touchVelocity?.recycle();touchVelocity=null;super.onDetachedFromWindow()}
     private data class PointerPress(val x: Float,val y: Float)
     private var pointerPress: PointerPress?=null
     private var mouseTouch=false
@@ -928,6 +947,35 @@ class TerminalView(context: Context) : View(context) {
         if(event.actionMasked==MotionEvent.ACTION_UP || event.actionMasked==MotionEvent.ACTION_CANCEL) mouseTouch=false
         if(selectionTouch || selection!=null) return selectionEvent(event)
         if(pointerHeld) return pointerEvent(event)
+        val canPinch=controlled && onPinchZoom!=null && screen?.mouseTracking==true && screen?.images?.isNotEmpty()==true
+        if(pinching || (canPinch && event.pointerCount==2 && event.actionMasked==MotionEvent.ACTION_POINTER_DOWN)) {
+            val activePinch=canPinch && event.pointerCount>=2 &&
+                event.actionMasked!=MotionEvent.ACTION_UP &&
+                event.actionMasked!=MotionEvent.ACTION_CANCEL &&
+                event.actionMasked!=MotionEvent.ACTION_POINTER_UP
+            if(activePinch) {
+                val span=kotlin.math.hypot(event.getX(1)-event.getX(0),event.getY(1)-event.getY(0))
+                if(!pinching) {
+                    removeCallbacks(longPress);scrollMetrics.end();scrollFling.abortAnimation();scrollMotion.reset()
+                    paneGesture.cancel();onPaneDrag?.invoke(0f,false);pressedLink=null;dragging=false;scrolling=false
+                    pinching=true;pinchSpan=span;suppressScrollTap=true
+                } else if(event.actionMasked==MotionEvent.ACTION_MOVE && pinchSpan>48f) {
+                    val ratio=span/pinchSpan
+                    if(ratio>=1.18f) {
+                        onPinchZoom?.invoke(1);pinchSpan=span
+                        performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                    } else if(ratio<=1f/1.18f) {
+                        onPinchZoom?.invoke(-1);pinchSpan=span
+                        performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                }
+            } else {
+                pinching=false;pinchSpan=0f;suppressScrollTap=true
+                removeCallbacks(longPress);paneGesture.cancel();dragging=false;scrolling=false
+                pressedLink=null;touchVelocity?.recycle();touchVelocity=null
+            }
+            return true
+        }
         if(event.actionMasked==MotionEvent.ACTION_DOWN) {
             touchVelocity?.recycle();touchVelocity=VelocityTracker.obtain();draggedKeyboardViewport=false
         }
@@ -935,7 +983,18 @@ class TerminalView(context: Context) : View(context) {
         sample.offsetLocation(event.rawX-event.x,event.rawY-event.y)
         touchVelocity?.addMovement(sample);sample.recycle()
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {suppressScrollTap=!scrollFling.isFinished || scrollTranslation!=0f;scrollFling.abortAnimation();scrollMotion.reset();invalidate();rememberPress(event.x,event.y);pressX=event.x;pressY=event.y;removeCallbacks(longPress);postDelayed(longPress,ViewConfiguration.getLongPressTimeout().toLong());wheelCol=((event.x-insetHorizontal)/desiredCellWidth).toInt();wheelRow=((event.y-insetTop)/desiredCellHeight).toInt();scrollFling.abortAnimation();startX=event.rawX;startY=event.rawY;lastScrollY=event.rawY;scrollPixels=0f;scrollMotion.reset();scrolling=false;dragging=false;paneGesture.begin(event.x, event.y)}
+            MotionEvent.ACTION_DOWN -> {
+                suppressScrollTap=!scrollFling.isFinished || scrollTranslation!=0f
+                scrollFling.abortAnimation();scrollMotion.reset();invalidate();rememberPress(event.x,event.y)
+                pressX=event.x;pressY=event.y;removeCallbacks(longPress)
+                postDelayed(longPress,ViewConfiguration.getLongPressTimeout().toLong())
+                val rawCol=((event.x-insetHorizontal)/desiredCellWidth).toInt()
+                val rawRow=((event.y-insetTop)/desiredCellHeight).toInt()
+                wheelCol=screen?.let {rawCol.coerceIn(0,(it.columns-1).coerceAtLeast(0))} ?: rawCol.coerceAtLeast(0)
+                wheelRow=screen?.let {rawRow.coerceIn(0,(it.rows-1).coerceAtLeast(0))} ?: rawRow.coerceAtLeast(0)
+                startX=event.rawX;startY=event.rawY;lastScrollY=event.rawY;scrollPixels=0f
+                scrolling=false;dragging=false;paneGesture.begin(event.x,event.y)
+            }
             MotionEvent.ACTION_MOVE -> {
                 if (event.pointerCount != 1) { removeCallbacks(longPress);paneGesture.cancel();onPaneDrag?.invoke(0f,false);dragging=false;scrolling=false }
                 else {
@@ -964,6 +1023,13 @@ class TerminalView(context: Context) : View(context) {
                     lastFlingY=0;scrollFling.fling(0,0,0,velocity,0,0,minimum,maximum);postInvalidateOnAnimation()
                     // Metrics only: a release below fling speed ends the gesture as a drag.
                     if(kotlin.math.abs(velocity)>=ViewConfiguration.get(context).scaledMinimumFlingVelocity) scrollMetrics.flingStarted() else scrollMetrics.end()
+                } else if(!draggedKeyboardViewport && frame!=null && frame.applicationScroll && frame.scroll.below==0L && frame.images.isNotEmpty()) {
+                    if(kotlin.math.abs(velocity)>=ViewConfiguration.get(context).scaledMinimumFlingVelocity) {
+                        val maxV=(cellHeight*90f).toInt().coerceAtLeast(2400)
+                        val clamped=velocity.coerceIn(-maxV,maxV)
+                        lastFlingY=0;scrollFling.fling(0,0,0,clamped,0,0,-1_000_000,1_000_000);postInvalidateOnAnimation()
+                        scrollMetrics.flingStarted()
+                    } else settleScroll()
                 } else settleScroll()
                 scrolling=false;paneGesture.cancel()
             } else if(dragging && onPaneDragEnd!=null) {
@@ -1026,9 +1092,22 @@ class TerminalView(context: Context) : View(context) {
             if(hit?.mouseTracking!=true || !pressedMouse || !pressedControlled || hit.scroll.below>0) {
                 tapLog {"tap: mouse branch bailed tracking=${frame?.mouseTracking} pressedMouse=$pressedMouse pressedControlled=$pressedControlled below=${frame?.scroll?.below}"};return}
             // A picture is clicked where it was touched, and the keyboard stays away: it would cover
-            // half of what is being looked at. The terminal menu still opens it.
-            if(pictureAt(x,y)) {super.performClick();pointer("click",1,x,y);return}
+            // half of what is being looked at. The contextual button or terminal menu opens it.
+            if(pictureAt(x,y)) {
+                lastPictureTapY=y
+                keyboardPan?.followCursor()
+                reportCursorViewport()
+                super.performClick();pointer("click",1,x,y);return
+            }
             onMouseClick(col,row,cellWidth.roundToInt().coerceAtLeast(1),cellHeight.roundToInt().coerceAtLeast(1))
+        }
+        if(!controlled && pictureAt(x,y)) {
+            lastPictureTapY=y
+            keyboardPan?.followCursor()
+            reportCursorViewport()
+            super.performClick()
+            onActivate(false)
+            return
         }
         super.performClick()
         val input=hit?.takeIf {showKeyboard && it.scroll.below==0L}

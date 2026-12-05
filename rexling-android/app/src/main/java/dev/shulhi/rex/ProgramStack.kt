@@ -72,6 +72,7 @@ internal fun programStackPaintedWidth(count: Int,framed: Boolean=false): Dp {
         return
     }
     val catalog=ProgramCatalog.tile(program.executable) ?: when(program.kind) {
+        ProgramKind.BROWSER -> "browser"
         ProgramKind.CLAUDE -> "claude_code"
         ProgramKind.CODEX -> "codex"
         ProgramKind.NEOVIM -> "neovim"
@@ -92,6 +93,7 @@ internal fun programStackPaintedWidth(count: Int,framed: Boolean=false): Dp {
     }
     val dark=LocalTerminalPalette.current.dark
     val colors=when(program.kind) {
+        ProgramKind.BROWSER -> listOf(0xff84c5fa,0xff418ee0,0xff245fa8)
         ProgramKind.CLAUDE -> listOf(0xffffb27b,0xffee743f,0xffcb4f28)
         ProgramKind.NEOVIM,ProgramKind.VIM -> listOf(0xff8dc492,0xff4a9760,0xff296f48)
         ProgramKind.GIT -> listOf(0xffffa485,0xffdb6544,0xffad3e2d)

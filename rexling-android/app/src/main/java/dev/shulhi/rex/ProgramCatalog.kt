@@ -26,6 +26,7 @@ internal object ProgramCatalog {
     )
     private val aliases=mapOf(
         "agy" to "antigravity","antigravity-cli" to "antigravity","rex-server" to "rex",
+        "terminal-browser" to "browser",
         "rex-cli" to "rex","cargo" to "rust","rustc" to "rust",
         "kubectl" to "kube","helm" to "kube","k3s" to "kube",
         "minikube" to "kube","gh" to "github","glab" to "gitlab",

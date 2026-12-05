@@ -98,11 +98,25 @@ struct InputAck {target:Target,paste:bool,reply:InputReply}
 struct CommandReply {target:Target,reply:InputReply}
 // Kotlin's marker for Shift+Enter (TerminalInput.SHIFT_ENTER).
 const SHIFT_ENTER:&str="\x1b[13;2u";
+fn kitty_key_event(text:&str)->Option<Value> {
+    let (key,mods,codepoint)=match text {
+        SHIFT_ENTER => ("enter","shift",13),
+        "\x1b[91;5u" => ("[","ctrl",91),
+        "\x1b[93;5u" => ("]","ctrl",93),
+        "\x1b[61;5u" => ("=","ctrl",61),
+        "\x1b[45;5u" => ("-","ctrl",45),
+        "\x1b[48;5u" => ("0","ctrl",48),
+        "\x1b[108;5u" => ("l","ctrl",108),
+        "\x1b[114;5u" => ("r","ctrl",114),
+        _ => return None,
+    };
+    Some(json!({"type":"key","payload":{"key":key,"mods":mods,"consumed_mods":"","text":"","unshifted_codepoint":codepoint,"composing":false,"action":"press"}}))
+}
 fn input_event(paste:bool,text:&str)->Value {
     if paste {json!({"type":"paste","payload":{"text":text}})}
     // A real key event, so Rex encodes it for the program's keyboard mode:
     // ESC[13;2u with the kitty protocol, ESC[27;2;13~ otherwise.
-    else if text==SHIFT_ENTER {json!({"type":"key","payload":{"key":"enter","mods":"shift","consumed_mods":"","text":"","unshifted_codepoint":13,"composing":false,"action":"press"}})}
+    else if let Some(event)=kitty_key_event(text) {event}
     else {json!({"type":"key","payload":{"key":"unidentified","mods":"","consumed_mods":"","text":text,"unshifted_codepoint":0,"composing":false,"action":"press"}})}
 }
 
@@ -138,6 +152,27 @@ mod shift_enter_tests {
         assert_eq!(event["payload"]["mods"],"shift");
         assert_eq!(input_event(false,"\r")["payload"]["key"],"unidentified");
         assert_eq!(input_event(true,SHIFT_ENTER)["type"],"paste");
+    }
+
+    #[test]
+    fn browser_ctrl_shortcuts_become_structured_key_events() {
+        for (seq,key,codepoint) in [
+            ("\x1b[91;5u","[",91),
+            ("\x1b[93;5u","]",93),
+            ("\x1b[61;5u","=",61),
+            ("\x1b[45;5u","-",45),
+            ("\x1b[48;5u","0",48),
+            ("\x1b[108;5u","l",108),
+            ("\x1b[114;5u","r",114),
+        ] {
+            let event=input_event(false,seq);
+            assert_eq!(event["type"],"key");
+            assert_eq!(event["payload"]["key"],key);
+            assert_eq!(event["payload"]["mods"],"ctrl");
+            assert_eq!(event["payload"]["unshifted_codepoint"],codepoint);
+            assert_eq!(input_event(true,seq)["type"],"paste");
+        }
+        assert_eq!(input_event(false,"hello")["payload"]["key"],"unidentified");
     }
 }
 type PreviewTask = Pin<Box<dyn Future<Output = Result<Vec<(String, Arc<Frame>)>>>>>;
@@ -1582,8 +1617,7 @@ impl Actor {
             if target!=self.input_target() || target.navigation<self.latest_navigation.load(Ordering::Acquire) {return Ok(());}
             if let (Some(cols),Some(rows))=(value["columns"].as_u64(),value["rows"].as_u64())
                 && cols>0 && rows>0 {
-                self.control.as_mut().context("not connected")?.terminal(&target.session,&target.block,"resize",
-                    json!({"columns":cols.clamp(1,512),"rows":rows.clamp(1,256)})).await?;
+                self.resize_terminal(cols.clamp(1,512),rows.clamp(1,256)).await?;
             }
         }
         if self.controlled && target.navigation>=self.latest_navigation.load(Ordering::Acquire) {

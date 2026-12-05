@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
         else -> null
     }
     val tint = color ?: when(program.kind) {
+        ProgramKind.BROWSER -> Color(if(dark) 0xff7cc4fa else 0xff1f6fb2)
         ProgramKind.CLAUDE -> Color(if(dark) 0xffe6a28a else 0xffb65f42)
         ProgramKind.NEOVIM, ProgramKind.VIM -> Color(if(dark) 0xff81be79 else 0xff43853d)
         ProgramKind.GIT -> Color(if(dark) 0xfff2876c else 0xffc7462b)
@@ -44,6 +45,11 @@ import androidx.compose.ui.unit.dp
         val u=size.width/24f
         fun line(x: Float,y: Float,x2: Float,y2: Float) = drawLine(tint,Offset(x*u,y*u),Offset(x2*u,y2*u),1.8f*u,StrokeCap.Round)
         when(program.kind) {
+            ProgramKind.BROWSER -> {
+                drawCircle(tint,9f*u,Offset(12f*u,12f*u),style=Stroke(1.7f*u))
+                line(3.5f,12f,20.5f,12f)
+                drawOval(tint,Offset(7.5f*u,3f*u),Size(9f*u,18f*u),style=Stroke(1.5f*u))
+            }
             ProgramKind.TMUX -> {
                 drawRoundRect(tint,Offset(2*u,3*u),Size(20*u,18*u),CornerRadius(2*u),style=Stroke(1.7f*u))
                 line(12f,3f,12f,21f);line(12f,12f,22f,12f)

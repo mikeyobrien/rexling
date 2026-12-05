@@ -127,6 +127,17 @@ class ProgramIdentityTest {
         assertEquals("fish",state.programs.getValue("a").executable)
         assertEquals("fish",ProgramCatalog.tile(state.programs.getValue("a").executable))
     }
+    @Test fun recognizesTerminalBrowserWithBrowserTileAndPreservesPageTitle() {
+        for(candidate in listOf("terminal-browser","/home/user/.local/bin/terminal-browser","browser")) {
+            val program=ProgramIdentity.resolve(listOf("fish",candidate))
+            assertEquals(ProgramKind.BROWSER,program.kind)
+            assertEquals("Browser",program.label)
+            assertEquals("browser",program.title)
+            assertEquals("browser",ProgramCatalog.tile(program.executable))
+            assertEquals("chargepoint",program.paneTitle("shell","chargepoint"))
+        }
+    }
+
     @Test fun specificProgramsWinOverInterpreterAndShellWrappers() {
         for((runtime,program) in listOf("node" to "gemini","node" to "codex","python3" to "jupyter","bash" to "yazi")) {
             assertEquals(program,ProgramIdentity.resolve(listOf(runtime,program)).executable)

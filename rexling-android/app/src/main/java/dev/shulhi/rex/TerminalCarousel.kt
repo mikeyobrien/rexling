@@ -6,6 +6,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -57,7 +59,8 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
     topOverlapPx: Int=0,
     topOverlapPxProvider: (() -> Int)?=null,
     squareCorners: Boolean=false,extendsUnderNavigation: Boolean=false,
-    navigationClearance: Dp=0.dp,bottomOverlayInset: Dp=0.dp,headerHeightSaved: ()->Int={0},headerOverlap: ()->Int={0},floatingMotion: FloatingPaneMotion?=null,swipeBackdrop: PaneSwipeBackdrop?=null) {
+    navigationClearance: Dp=0.dp,bottomOverlayInset: Dp=0.dp,headerHeightSaved: ()->Int={0},headerOverlap: ()->Int={0},floatingMotion: FloatingPaneMotion?=null,swipeBackdrop: PaneSwipeBackdrop?=null,
+    showPictureKeyboard: Boolean=false,onShowKeyboard: (() -> Unit)?=null,onBrowserBack: (() -> Unit)?=null,onPinchZoom: ((Int) -> Unit)?=null) {
     val switchLayout=remember(paneLayout,blocks) {paneLayout.filter {p->blocks.any {it.id==p.id}}.sortedBy {it.layer}}
     val hasMinimap=blocks.all {b->switchLayout.any {it.id==b.id}}
     val localHaze=remember {HazeState()}
@@ -205,6 +208,7 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
                                     view.onPaste=if(center && block.id==liveBlock) onPaste else ({false})
                                     view.onInput=onInput
                                     view.onMouseClick=if(center && block.id==liveBlock) onMouseClick else ({_,_,_,_->})
+                                    view.onPinchZoom=if(center && block.id==liveBlock) onPinchZoom else null
                                     view.onShortcut=if(center && block.id==liveBlock) onShortcut else ({false})
                                     view.mouseTarget=mouseTarget
                                     view.onActivate=if(center && block.id==liveBlock) onActivate else ({})
@@ -246,6 +250,7 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
                 val pill=Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant)
                     .border(1.dp,MaterialTheme.colorScheme.outline.copy(alpha=.3f),CircleShape)
                 Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    if(showPictureKeyboard && onBrowserBack!=null) PictureBrowserBackPill(onBrowserBack)
                     // More panes than fit as icons fall back to dots.
                     if(blocks.size>7) PanePositionIndicator(index,blocks.size,offset={-drag/stride})
                     else Row(Modifier.then(pill).padding(4.dp),verticalAlignment=Alignment.CenterVertically) {
@@ -263,8 +268,16 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
                         .clickable(enabled=newPaneEnabled,role=Role.Button,onClick=onNewPane).semantics {contentDescription="New pane"},contentAlignment=Alignment.Center) {
                         ChromeSymbol(ChromeIcon.ADD,Modifier.size(14.dp))
                     }
+                    if(showPictureKeyboard && onShowKeyboard!=null) PictureKeyboardPill(onShowKeyboard,onPaste)
                 }
             }
+        } else if(showPictureKeyboard && onShowKeyboard!=null) {
+            PictureActionPills(
+                Modifier.align(Alignment.BottomEnd).padding(end=12.dp,bottom=10.dp+bottomControlsInset+bottomOverlayInset),
+                onShowKeyboard=onShowKeyboard,
+                onBrowserBack=onBrowserBack,
+                onPaste=onPaste,
+            )
         }
         if(showSwitch) {
             // Top right, clear of the prompt and whatever is being typed at the bottom of the screen.
@@ -300,4 +313,38 @@ internal class PaneSwipeBackdrop(val side: TabBarPosition) {
         derivedStateOf(referentialEqualityPolicy()) {previewFrame(block)}
     }.value ?: handoff.frame(block)
     content(frame)
+}
+
+@Composable internal fun PictureActionPills(
+    modifier: Modifier=Modifier,
+    onShowKeyboard: () -> Unit,
+    onBrowserBack: (() -> Unit)?=null,
+    onPaste: (() -> Boolean)?=null,
+) {
+    Row(modifier,verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        if(onBrowserBack!=null) PictureBrowserBackPill(onBrowserBack)
+        PictureKeyboardPill(onShowKeyboard,onPaste)
+    }
+}
+
+@Composable internal fun PictureBrowserBackPill(onClick: () -> Unit) {
+    val scheme=MaterialTheme.colorScheme
+    Box(Modifier.size(38.dp,34.dp).clip(CircleShape).background(scheme.surfaceVariant)
+        .border(1.dp,scheme.outline.copy(alpha=.3f),CircleShape)
+        .clickable(role=Role.Button,onClick=onClick).semantics {contentDescription="Browser back"},
+        contentAlignment=Alignment.Center) {
+        ChromeSymbol(ChromeIcon.LEFT,Modifier.size(16.dp))
+    }
+}
+
+@Composable internal fun PictureKeyboardPill(onClick: () -> Unit,onPaste: (() -> Boolean)?=null) {
+    val scheme=MaterialTheme.colorScheme
+    val background=scheme.primary.copy(alpha=.22f).compositeOver(scheme.surfaceVariant)
+    Box(Modifier.size(38.dp,34.dp).clip(CircleShape).background(background)
+        .border(1.dp,scheme.outline.copy(alpha=.3f),CircleShape)
+        .combinedClickable(role=Role.Button,onLongClickLabel=if(onPaste!=null) "Paste clipboard" else null,onLongClick=onPaste?.let {{it()}},onClick=onClick)
+        .semantics {contentDescription="Show keyboard"},
+        contentAlignment=Alignment.Center) {
+        ChromeSymbol(ChromeIcon.KEYBOARD,Modifier.size(18.dp),scheme.onSurface)
+    }
 }

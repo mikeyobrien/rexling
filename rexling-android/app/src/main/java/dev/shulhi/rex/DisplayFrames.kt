@@ -2,7 +2,14 @@ package dev.shulhi.rex
 
 import android.view.Choreographer
 
-internal data class TerminalDisplayLayout(val target: String="",val hasScreen: Boolean=false,val columns: Int=0,val rows: Int=0,val below: Boolean=false)
+internal data class TerminalDisplayLayout(
+    val target: String="",
+    val hasScreen: Boolean=false,
+    val columns: Int=0,
+    val rows: Int=0,
+    val below: Boolean=false,
+    val interactivePicture: Boolean=false,
+)
 
 internal interface DisplayFrameClock {
     fun post(callback: ()->Unit)

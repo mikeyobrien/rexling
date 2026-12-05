@@ -120,6 +120,10 @@ internal fun MultiPaneLayout(
     floatingMotion: FloatingPaneMotion?=null,
     tapOpensKeyboard: Boolean=false,
     onShortcut: (TerminalShortcut)->Boolean={false},
+    keyboardVisible: Boolean=false,
+    onShowKeyboard: (() -> Unit)?=null,
+    onBrowserBack: (() -> Unit)?=null,
+    onPinchZoom: ((Int) -> Unit)?=null,
 ) {
     val palette=LocalTerminalPalette.current
     val scheme=MaterialTheme.colorScheme
@@ -325,6 +329,7 @@ internal fun MultiPaneLayout(
                         view.onInput=client::type
                         view.onActivate=client::takeControl
                         view.onMouseClick=client::click
+                        view.onPinchZoom=if(live) onPinchZoom else null
                         view.onShortcut=if(live) onShortcut else ({false})
                         view.onWheel={lines,col,row,cw,ch->
                             if(!live) client.wheelMirror(session,window,pane.id,lines,col,row,cw,ch)
@@ -362,6 +367,13 @@ internal fun MultiPaneLayout(
                     } else if(paneFrame==null && (!live || !display.hasScreen)) {
                         Text("Opening terminal…",Modifier.align(Alignment.Center),
                             fontFamily=MonoUi,fontSize=12.sp,color=scheme.onSurfaceVariant)
+                    } else if(live && display.interactivePicture && !keyboardVisible && onShowKeyboard!=null) {
+                        PictureActionPills(
+                            Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                            onShowKeyboard=onShowKeyboard,
+                            onBrowserBack=onBrowserBack,
+                            onPaste=onPaste,
+                        )
                     }
                 }
                 val isZoomed=pane.id==zoomed

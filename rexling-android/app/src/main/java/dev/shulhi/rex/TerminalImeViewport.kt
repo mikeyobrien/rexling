@@ -16,6 +16,20 @@ import kotlin.math.roundToInt
 
 internal data class TerminalKeyboardFocus(val top: Float,val cursorBottom: Float,val contentBottom: Float)
 
+internal fun pictureTapKeyboardFocus(
+    tapY: Float,
+    insetTop: Float,
+    insetBottom: Float,
+    viewHeight: Int,
+    cellHeight: Float,
+): TerminalKeyboardFocus {
+    val line = cellHeight.coerceAtLeast(1f)
+    val y = tapY.coerceIn(insetTop, (viewHeight - insetBottom).coerceAtLeast(insetTop))
+    val top = (y - line * 2f).coerceAtLeast(insetTop)
+    val bottom = (y + line * 3f).coerceAtMost(viewHeight.toFloat()).coerceAtLeast(top + line)
+    return TerminalKeyboardFocus(top, bottom, bottom)
+}
+
 /** Keep the viewport anchored while the cursor is hidden during a repaint or scrollback. */
 internal class TerminalImePanState {
     private var lastFocus: TerminalKeyboardFocus?=null

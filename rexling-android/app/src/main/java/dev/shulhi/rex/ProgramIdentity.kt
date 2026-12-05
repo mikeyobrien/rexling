@@ -2,7 +2,7 @@ package dev.shulhi.rex
 
 import java.util.Locale
 
-enum class ProgramKind { TERMINAL, CLAUDE, CODEX, NEOVIM, VIM, GIT, PYTHON, NODE, SSH, TMUX, MONITOR, CLOUDFLARE }
+enum class ProgramKind { TERMINAL, BROWSER, CLAUDE, CODEX, NEOVIM, VIM, GIT, PYTHON, NODE, SSH, TMUX, MONITOR, CLOUDFLARE }
 data class ProgramIdentity(val kind: ProgramKind, val label: String, val executable: String="",val pending: Boolean=false) {
     /** These agents keep the terminal cursor at the input row while drawing their own. */
     internal val supportsHiddenCursorInput: Boolean get() = when(kind) {
@@ -12,7 +12,7 @@ data class ProgramIdentity(val kind: ProgramKind, val label: String, val executa
     }
 
     val title: String get() = when(kind) {
-        ProgramKind.CLAUDE -> "claude"; ProgramKind.CODEX -> "codex"; ProgramKind.NEOVIM -> "nvim"
+        ProgramKind.BROWSER -> "browser"; ProgramKind.CLAUDE -> "claude"; ProgramKind.CODEX -> "codex"; ProgramKind.NEOVIM -> "nvim"
         ProgramKind.VIM -> "vim"; ProgramKind.GIT -> "git"; ProgramKind.PYTHON -> "python"
         ProgramKind.NODE -> "node"; ProgramKind.SSH -> "ssh"; ProgramKind.TMUX -> "tmux"
         ProgramKind.MONITOR -> "monitor"; ProgramKind.CLOUDFLARE -> "cloudflared"; ProgramKind.TERMINAL -> label
@@ -50,6 +50,7 @@ data class ProgramIdentity(val kind: ProgramKind, val label: String, val executa
                 val path = candidate.replace('\\', '/').lowercase(Locale.ROOT)
                 val name = path.substringAfterLast('/').trimStart('-').removeSuffix(".exe").removeSuffix(".cmd")
                 val kind = when {
+                    name in listOf("terminal-browser", "browser") -> ProgramKind.BROWSER
                     name in listOf("claude", "claude-code", "claude-code.js") || path.contains("/@anthropic-ai/claude-code/") -> ProgramKind.CLAUDE
                     name in listOf("codex", "codex.js", "@openai/codex") || path.contains("/@openai/codex/") || Regex("codex-(aarch64|x86_64)-.*").matches(name) -> ProgramKind.CODEX
                     name in listOf("nvim", "neovim") -> ProgramKind.NEOVIM
@@ -68,6 +69,7 @@ data class ProgramIdentity(val kind: ProgramKind, val label: String, val executa
                     continue
                 }
                 val resolved=ProgramIdentity(kind, when(kind) {
+                    ProgramKind.BROWSER -> "Browser"
                     ProgramKind.CLAUDE -> "Claude Code"; ProgramKind.CODEX -> "Codex"
                     ProgramKind.NEOVIM -> "Neovim"; ProgramKind.VIM -> "Vim"; ProgramKind.GIT -> "Git"
                     ProgramKind.PYTHON -> "Python"; ProgramKind.NODE -> "JavaScript runtime"

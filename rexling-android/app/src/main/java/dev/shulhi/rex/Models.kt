@@ -157,6 +157,11 @@ object TerminalInput {
     // turns this kitty sequence into a real Shift+Enter key event, which Rex
     // then encodes for whatever keyboard mode the program enabled.
     const val SHIFT_ENTER = "\u001b[13;2u"
+    const val CTRL_BRACKET_LEFT = "\u001b[91;5u"
+    const val CTRL_BRACKET_RIGHT = "\u001b[93;5u"
+    const val CTRL_EQUALS = "\u001b[61;5u"
+    const val CTRL_MINUS = "\u001b[45;5u"
+    const val CTRL_ZERO = "\u001b[48;5u"
     /**
      * Keys from an on-screen keyboard commit. In a multi-line field Gboard's Enter commits a lone
      * "\n" (LF, Ctrl+J), which TUIs such as Claude Code read as "insert newline" rather than submit.
