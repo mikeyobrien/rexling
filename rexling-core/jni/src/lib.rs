@@ -189,23 +189,35 @@ pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_readUpdateInto(
 /// Returns whether every pixel was opaque, in which case nothing changed. Rounds as Skia does,
 /// so a picture looks the same as one Android premultiplied itself.
 fn premultiply(pixels: &mut [u8]) -> bool {
-    let pixels=pixels.as_chunks_mut::<4>().0;
-    let Some(first)=pixels.iter().position(|pixel|pixel[3]!=255) else {return true;};
-    for pixel in &mut pixels[first..] {
-        let alpha=u32::from(pixel[3]);
-        if alpha==255 {continue;}
-        if alpha==0 {
-            pixel[0]=0;
-            pixel[1]=0;
-            pixel[2]=0;
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            let scaled=u32::from(*channel)*alpha+128;
-            *channel=((scaled+(scaled>>8))>>8) as u8;
+    // Rounded corners often make an entire surface non-opaque even though
+    // most cache lines are solid. Reduce packed pixels before writing a block.
+    fn convert(block: &mut [[u8; 4]]) {
+        for pixel in block {
+            // Red and blue occupy independent 16-bit lanes. Each sum
+            // is at most 65153 + 254; the mask prevents cross-lane carry.
+            let rgba = u32::from_le_bytes(*pixel);
+            let alpha = rgba >> 24;
+            let rb = (rgba & 0x00ff00ff) * alpha + 0x00800080;
+            let rb = ((rb + ((rb >> 8) & 0x00ff00ff)) >> 8) & 0x00ff00ff;
+            let g = ((rgba >> 8) & 255) * alpha + 128;
+            let g = (g + (g >> 8)) & 0xff00;
+            *pixel = (rb | g | (alpha << 24)).to_le_bytes();
         }
     }
-    false
+    let (blocks, tail) = pixels.as_chunks_mut::<4>().0.as_chunks_mut::<32>();
+    let mut opaque = true;
+    for block in blocks {
+        let bits = block.iter().fold(u32::MAX, |bits, &p| bits & u32::from_le_bytes(p));
+        if bits >> 24 != 255 {
+            opaque = false;
+            convert(block);
+        }
+    }
+    if tail.iter().any(|p| p[3] != 255) {
+        opaque = false;
+        convert(tail);
+    }
+    opaque
 }
 
 /// Readies a stretch of RGBA in a direct buffer to be copied into a bitmap as it is: 1 when
@@ -228,6 +240,53 @@ pub extern "system" fn Java_dev_shulhi_rex_NativeBridge_premultiplyPixels(
 
 #[cfg(test)]
 mod pixel_tests {
+    #[test]
+    fn premultiplication_matches_rounded_division_for_every_alpha_and_channel() {
+        let mut input = Vec::new();
+        for alpha in 0..=255u8 {
+            for channel in 0..=255u8 {
+                input.extend_from_slice(&[channel, 255 - channel, channel ^ alpha, alpha]);
+            }
+        }
+        let mut expected = input.clone();
+        for pixel in expected.chunks_exact_mut(4) {
+            let a = u32::from(pixel[3]);
+            for channel in &mut pixel[..3] {
+                *channel = ((u32::from(*channel) * a + 127) / 255) as u8;
+            }
+        }
+        assert!(!super::premultiply(&mut input));
+        assert_eq!(input, expected);
+        for count in 0..130 {
+            let mut bytes = vec![255; 1 + 4 * count + 3];
+            assert!(super::premultiply(&mut bytes[1..]));
+            assert!(bytes.iter().all(|&b| b == 255));
+            if count != 0 {
+                bytes[4 * count] = 77;
+                assert!(!super::premultiply(&mut bytes[1..]));
+                assert_eq!(&bytes[4 * count - 3..], &[77, 77, 77, 77, 255, 255, 255]);
+            }
+        }
+    }
+    #[test]
+    fn packed_channels_do_not_bleed_at_sparse_alpha_edges() {
+        for offset in 0..8 {
+            for edge in 0..70 {
+                let mut bytes = vec![0x62; offset];
+                for i in 0..70 {
+                    let alpha = if i == edge { 113 } else { 255 };
+                    bytes.extend_from_slice(&[i * 3, 255 - i, i * 2, alpha]);
+                }
+                bytes.extend_from_slice(&[17, 8]);
+                let mut expected = bytes.clone();
+                for ch in &mut expected[offset + edge as usize * 4..][..3] {
+                    *ch = ((u32::from(*ch) * 113 + 127) / 255) as u8;
+                }
+                assert!(!super::premultiply(&mut bytes[offset..]));
+                assert_eq!(bytes, expected);
+            }
+        }
+    }
     #[test]
     fn see_through_pixels_are_premultiplied_and_opaque_pictures_are_left_alone() {
         let mut opaque=[10,20,30,255,255,0,7,255];
